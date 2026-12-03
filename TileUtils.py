@@ -15,6 +15,84 @@ def swap_channel_order(img):
     return img[..., ::-1]
 
 
+def downsample_tile(tile_img, scale_factor):
+    # INTER_AREA is the standard choice for shrinking - area-averages rather than
+    # naively sampling, avoiding aliasing when reducing by a large factor like 20x
+    new_w = max(1, int(round(tile_img.shape[1] * scale_factor)))
+    new_h = max(1, int(round(tile_img.shape[0] * scale_factor)))
+    return cv2.resize(tile_img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+
+# Which scene (QuPath's "ScanRegion<N>") to use for each CZI that holds more than one,
+# keyed by filename without .czi. There is no default: any scene can hold real tissue,
+# so a multi-scene CZI missing from here raises an error instead of being guessed at.
+CZI_SCENES = {
+    "HnE_R24-101_H11_5a_5x": 0,
+}
+
+
+class CziScene:
+    """Reads one scene of a mosaic CZI. Every script that turns a CZI into an image
+    must go through this, so their outputs share the same origin and extent."""
+
+    def __init__(self, path):
+        # Imported here because scripts that never open a CZI also import TileUtils,
+        # and their environments may not have aicspylibczi.
+        from aicspylibczi import CziFile
+        self.czifile = CziFile(path)
+        self.meta = self.czifile.meta
+
+        scenes = sorted({s for dims in self.czifile.get_dims_shape()
+                         for s in range(*dims.get("S", (0, 1)))})
+        if len(scenes) == 1:
+            self.scene = None  # nothing to select between
+            self.bbox = self.czifile.get_mosaic_bounding_box()
+        else:
+            stem = os.path.splitext(os.path.basename(path))[0]
+            if stem not in CZI_SCENES:
+                raise ValueError(f"{path} has multiple scenes {scenes}: check them in QuPath and "
+                                 f"add '{stem}' to CZI_SCENES in TileUtils.py")
+            self.scene = CZI_SCENES[stem]
+            if self.scene not in scenes:
+                raise ValueError(f"{path}: CZI_SCENES selects scene {self.scene}, but it only has {scenes}")
+            self.bbox = self.czifile.get_all_mosaic_scene_bounding_boxes()[self.scene]
+            print(f"{os.path.basename(path)}: using scene {self.scene} of {scenes}")
+        self._scene_dim = {} if self.scene is None else {"S": self.scene}
+
+    def tile_bounding_boxes(self):
+        return self.czifile.get_all_mosaic_tile_bounding_boxes(C=0, **self._scene_dim)
+
+    def read_tile(self, m_index):
+        # read_image has no scale_factor - always native/full resolution (unlike read_mosaic),
+        # and reads straight from that tile's subblock, with no stitching/blending from neighbors
+        tile_img, _ = self.czifile.read_image(M=m_index, C=0, **self._scene_dim)
+        return swap_channel_order(np.squeeze(tile_img))
+
+    def read_downsampled(self, scale_factor):
+        """RGB image of the whole scene, with unscanned areas white."""
+        bbox = self.bbox
+        if self.scene is None:
+            img = self.czifile.read_mosaic(
+                C=0, scale_factor=scale_factor,
+                region=(bbox.x, bbox.y, bbox.w, bbox.h),
+                background_color=(1, 1, 1),
+            )[0, :, :, :]
+            return swap_channel_order(img)
+
+        # read_mosaic can't select a scene, and cropping to this scene's bbox would still
+        # include other scenes' tiles where the bboxes overlap - so place this scene's
+        # tiles one by one. Size is truncated, not rounded, to match read_mosaic's.
+        height, width = int(bbox.h * scale_factor), int(bbox.w * scale_factor)
+        img = np.full((height, width, 3), 255, dtype=np.uint8)
+        for tile_info, tile_bbox in self.tile_bounding_boxes().items():
+            tile = downsample_tile(self.read_tile(tile_info.m_index), scale_factor)
+            x0 = int(round((tile_bbox.x - bbox.x) * scale_factor))
+            y0 = int(round((tile_bbox.y - bbox.y) * scale_factor))
+            y1, x1 = min(y0 + tile.shape[0], height), min(x0 + tile.shape[1], width)
+            img[y0:y1, x0:x1] = tile[:y1 - y0, :x1 - x0]
+        return img
+
+
 def make_tissue_mask(img_rgb, sat_threshold=30, min_component_area=500,
                      morph_open_radius=3, morph_close_radius=10):
     # Convert to HSV and pull the saturation channel — tissue is stained (high sat),

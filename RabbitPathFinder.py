@@ -93,6 +93,18 @@ def mr_norm_csv_suffix(mr_norm_dir):
     return f'_{mr_norm_dir}' if mr_norm_dir else '_raw'
 
 
+def mr_features_csv_name(table, mr_norm_dir):
+    """ExtractMRFeatures.py's MR feature CSV for one table ('voxel', 'tile_size16',
+    'patch_stride4', ...): one row per voxel/tile/patch, keyed by vx/vy/vz, no H&E labels."""
+    return f'{table}_mr_features{mr_norm_csv_suffix(mr_norm_dir)}.csv'
+
+
+def he_targets_csv_name(table, mr_norm_dir, label_source):
+    """ExtractMRFeatures.py's H&E target CSV for one table and label source: the same rows
+    (vx/vy/vz) as that table's MR feature CSV, with one {class}_fraction column per class."""
+    return f'{table}_he_targets{mr_norm_csv_suffix(mr_norm_dir)}_{label_source}.csv'
+
+
 def find_nii(directory):
     for ext in ("*.nii.gz", "*.nii"):
         matches = [p for p in Path(directory).glob(ext) if not p.name.startswith("._")]

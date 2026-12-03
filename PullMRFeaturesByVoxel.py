@@ -5,15 +5,23 @@ import nibabel as nib
 import pandas as pd
 
 
-def load_mr_volumes(mr_dir):
-    """Load every MR contrast volume in mr_dir, keyed by filename stem (minus
-    _regToDay3End). These share the pipeline's common MR grid directly (see
+def _mr_volume_paths(mr_dir):
+    """{filename stem (minus _regToDay3End): path} for every MR contrast volume in mr_dir."""
+    return {os.path.basename(f).replace('_regToDay3End.nii.gz', ''): f
+            for f in sorted(glob.glob(os.path.join(mr_dir, '*.nii.gz')))}
+
+
+def mr_volume_stems(mr_dir):
+    """The stems load_mr_volumes would key mr_dir's volumes by, without loading them."""
+    return list(_mr_volume_paths(mr_dir))
+
+
+def load_mr_volumes(mr_dir, stems=None):
+    """Load every MR contrast volume in mr_dir (or only those stems), keyed by filename stem
+    (minus _regToDay3End). These share the pipeline's common MR grid directly (see
     ResampleToDay3End.py's INVIVO_REF_PATH fix) -- no axis correction needed."""
-    volumes = {}
-    for f in sorted(glob.glob(os.path.join(mr_dir, '*.nii.gz'))):
-        stem = os.path.basename(f).replace('_regToDay3End.nii.gz', '')
-        volumes[stem] = nib.load(f).get_fdata(dtype=np.float32)
-    return volumes
+    return {stem: nib.load(f).get_fdata(dtype=np.float32)
+            for stem, f in _mr_volume_paths(mr_dir).items() if stems is None or stem in stems}
 
 
 def mr_grid_reference(mr_dir):

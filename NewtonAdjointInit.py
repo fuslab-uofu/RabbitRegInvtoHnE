@@ -187,11 +187,14 @@ def apply_A_adjoint(r, corners, source_shape):
     return out_flat.reshape(source_shape)
 
 
-def normalized_adjoint_init(b, Q, corners, source_shape, a0=None, tau=1e-6):
-    """Eq. 32-33: d = A*_h(Q*1), n = A*_h(Q*b), a0-fallback where coverage <= tau."""
+def normalized_adjoint_init(b, Q, corners, source_shape, a0=None, tau=1e-6, coverage=None):
+    """Eq. 32-33: d = A*_h(Q*1), n = A*_h(Q*b), a0-fallback where coverage <= tau.
+    coverage: d precomputed for this same Q, to skip one adjoint scatter when several
+    b share a Q (e.g. every class channel from one tile set)."""
     if a0 is None:
         a0 = np.zeros(source_shape, dtype=np.float64)
-    coverage = apply_A_adjoint(Q, corners, source_shape)
+    if coverage is None:
+        coverage = apply_A_adjoint(Q, corners, source_shape)
     numerator = apply_A_adjoint(Q * b, corners, source_shape)
     a = a0.copy()
     covered = coverage > tau

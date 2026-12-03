@@ -8,10 +8,11 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 from numbers_parser import Document
 
-from RabbitPathFinder import (block_analysis_dir, block_label, class_fraction_col, class_predictions_dir,
-                              day3end_mr_dir, load_ready_rabbit_blocks, mr_norm_csv_suffix)
+from RabbitPathFinder import (block_analysis_dir, block_label, class_predictions_dir, day3end_mr_dir,
+                              he_targets_csv_name, load_ready_rabbit_blocks, mr_features_csv_name,
+                              rabbit_data_dir, rabbit_reg_proj_dir)
 from PaintHnEFeatureToInVivo import valid_mask, build_axial_summary
-from PullMRFeaturesByVoxel import load_mr_volumes, extract_voxelwise_features, mr_grid_reference
+from PullMRFeaturesByVoxel import load_mr_volumes, extract_voxelwise_features, mr_grid_reference, mr_volume_stems
 from extract_mri_embedding import embed_tile, load_model, patch_pixel_center
 from extract_mr_derived_features import gradient_magnitude, neighborhood_mean_std
 from extract_radiomics_features import build_radiomics_extractor, radiomics_features
@@ -97,20 +98,15 @@ def load_day_labels(rename_doc_path, rabbit_id, day='day3', allowed_columns=None
     return {val: col for col, val in zip(header, rabbit_row) if col in wanted and val}
 
 
-def select_day_volumes(mr_volumes, stem_to_label):
-    """Keep volumes whose stem prefix-matches a rename-doc stem (either direction).
-    Returns ({stem: volume}, {stem: label}), keyed by the original file stem."""
-    selected, labels = {}, {}
-    for stem, arr in mr_volumes.items():
+def match_stems_to_labels(stems, stem_to_label):
+    """{file stem: label} for the file stems that prefix-match a rename-doc stem (either direction)."""
+    labels = {}
+    for stem in stems:
         for doc_stem, label in stem_to_label.items():
             if stem == doc_stem or stem.startswith(doc_stem) or doc_stem.startswith(stem):
-                selected[stem] = arr
                 labels[stem] = label
                 break
-    missing = set(stem_to_label.values()) - set(labels.values())
-    if missing:
-        print(f"Note: label(s) with no matching loaded volume: {missing}")
-    return selected, labels
+    return labels
 
 
 def restrict_to_common_labels(per_block_labels):
@@ -127,11 +123,6 @@ def restrict_to_common_labels(per_block_labels):
             if still_missing:
                 print(f"  {name} missing: {sorted(still_missing)}")
     return common
-
-
-def filter_to_labels(selected, labels, keep_labels):
-    return ({stem: arr for stem, arr in selected.items() if labels[stem] in keep_labels},
-            {stem: lab for stem, lab in labels.items() if lab in keep_labels})
 
 
 def rename_to_standardized_mr_columns(df, mr_labels):
@@ -507,62 +498,97 @@ def combined_extra_volumes(data):
     return extra
 
 
-def load_rabbit_mr(rabbit_id, block_num, base_dir, rename_doc_path, label_source, day='day3',
-                    mr_norm_dir='Normalized', allowed_columns=None, show_slices=False):
-    """One block's MR volumes and H&E class fraction maps (label_source's projection), all on
-    the MR grid. Returns (he_arr, he_classes, metadata, MR volumes, MR labels); he_arr is the
-    H&E coverage map (1 where H&E covers the voxel, NaN elsewhere), which drives tiling and
-    coverage, and he_classes holds the per-class fractions used as targets."""
-    mr_dir = day3end_mr_dir(base_dir, rabbit_id, mr_norm_dir)
-    mr_volumes = load_mr_volumes(mr_dir)
+def he_target_col(label_source, class_name):
+    """In-memory column for one label source's fraction of class_name. Every source's targets
+    travel together through extraction and are split into one CSV per source when saved."""
+    return f'{label_source}/{class_name}_fraction'
 
-    he_classes = load_class_fraction_volumes(rabbit_id, block_num, label_source,
-                                             mr_grid_reference(mr_dir))
-    # Every class map is NaN exactly where no H&E covers the voxel, so any one gives coverage.
-    he_arr = np.where(np.isfinite(next(iter(he_classes.values()))), 1.0, np.nan).astype(np.float32)
-    metadata, _, _ = build_axial_summary(he_arr, HE_FRACTION_THRESHOLD)
 
+def rabbit_mr_labels(rabbit_id, base_dir, rename_doc_path, day, mr_norm_dir, allowed_columns):
+    """{file stem: standardized label} for one rabbit's requested contrasts, from file names
+    only (no volumes loaded)."""
     stem_to_label = load_day_labels(rename_doc_path, f'R{rabbit_id}', day=day,
                                      allowed_columns=allowed_columns)
-    selected, labels = select_day_volumes(mr_volumes, stem_to_label)
-    name = block_label(rabbit_id, block_num)
-    print(f"{name}: {len(selected)}/{len(stem_to_label)} requested "
-          f"{day} contrast(s) loaded")
-    if show_slices:
-        plot_he_mr_slices(he_arr, selected, metadata, labels=labels,
-                          title=f"{name}: H&E vs MR ({mr_norm_dir or 'raw'})")
-    return he_arr, he_classes, metadata, selected, labels
+    return match_stems_to_labels(mr_volume_stems(day3end_mr_dir(base_dir, rabbit_id, mr_norm_dir)),
+                                 stem_to_label)
 
 
-def load_all_rabbit_data(rabbit_blocks, base_dir, rename_doc_path, label_source, day='day3',
-                          mr_norm_dir='Normalized', show_slices=False, contrasts=None):
-    """Load every (rid, block_num) block's H&E/MR once, restricted to contrasts common to all
-    blocks (and to `contrasts`, a list of standardized labels, if given).
-    Returns {(rid, block_num): data}; blocks of one rabbit share that rabbit's MR volumes."""
-    allowed_columns = columns_present_for_all_rabbits(
-        rename_doc_path, sorted({f'R{rid}' for rid, _ in rabbit_blocks}), day=day)
+def common_mr_labels(rabbit_blocks, base_dir, rename_doc_path, day='day3', mr_norm_dir='Normalized',
+                     contrasts=None):
+    """Contrast labels every block has (restricted to `contrasts`, standardized labels, if given),
+    worked out from the rename doc and file names before any volume is loaded, so blocks can then
+    be loaded one rabbit at a time and still share the same contrasts."""
+    rabbit_ids = sorted({rid for rid, _ in rabbit_blocks})
+    allowed_columns = columns_present_for_all_rabbits(rename_doc_path, [f'R{rid}' for rid in rabbit_ids], day=day)
     if contrasts is not None:
         unavailable = set(contrasts) - allowed_columns
         if unavailable:
             raise ValueError(f"Requested contrast(s) not available for every rabbit: {sorted(unavailable)}")
         allowed_columns = set(contrasts)
+    labels_by_rabbit = {rid: rabbit_mr_labels(rid, base_dir, rename_doc_path, day, mr_norm_dir, allowed_columns)
+                        for rid in rabbit_ids}
+    return restrict_to_common_labels({block_label(rid, block_num): labels_by_rabbit[rid]
+                                      for rid, block_num in rabbit_blocks}), allowed_columns
 
-    per_block = {(rid, block_num): load_rabbit_mr(rid, block_num, base_dir, rename_doc_path,
-                                                  label_source, day, mr_norm_dir, allowed_columns,
-                                                  show_slices)
-                 for rid, block_num in rabbit_blocks}
 
-    common_labels = restrict_to_common_labels(
-        {block_label(*key): labels for key, (*_, labels) in per_block.items()})
+def load_block_he(rabbit_id, block_num, label_sources, mr_ref):
+    """One block's H&E side on the MR grid: (he_arr, he_targets, metadata). he_targets holds every
+    label source's class fraction maps ({he_target_col: volume}); he_arr is the H&E coverage map
+    (1 where H&E covers the voxel, NaN elsewhere) from the first source, which drives tiling."""
+    he_targets = {}
+    for source in label_sources:
+        for class_name, vol in load_class_fraction_volumes(rabbit_id, block_num, source, mr_ref).items():
+            he_targets[he_target_col(source, class_name)] = vol
+    # Every class map is NaN exactly where no H&E covers the voxel, so any one gives coverage.
+    first_map = he_targets[next(c for c in he_targets if c.startswith(f'{label_sources[0]}/'))]
+    he_arr = np.where(np.isfinite(first_map), 1.0, np.nan).astype(np.float32)
+    metadata, _, _ = build_axial_summary(he_arr, HE_FRACTION_THRESHOLD)
+    return he_arr, he_targets, metadata
 
-    rabbit_data = {}
-    for key, (he_arr, he_classes, metadata, selected, labels) in per_block.items():
-        selected, labels = filter_to_labels(selected, labels, common_labels)
-        rabbit_data[key] = {
-            'he_arr': he_arr, 'he_classes': he_classes, 'metadata': metadata,
-            'mr_volumes': selected, 'mr_labels': labels,
-        }
-    return rabbit_data
+
+def iter_block_data(rabbit_blocks, base_dir, rename_doc_path, label_sources, day='day3',
+                    mr_norm_dir='Normalized', show_slices=False, contrasts=None):
+    """Yields ((rid, block_num), data) for every block, one at a time so only one rabbit's MR and
+    one block's H&E maps are in memory. A rabbit's MR volumes are loaded once and shared by its
+    blocks. Every block gets the contrasts common to all blocks (see common_mr_labels)."""
+    keep_labels, allowed_columns = common_mr_labels(rabbit_blocks, base_dir, rename_doc_path, day,
+                                                    mr_norm_dir, contrasts)
+    blocks_by_rabbit = {}
+    for rid, block_num in rabbit_blocks:
+        blocks_by_rabbit.setdefault(rid, []).append(block_num)
+
+    for rid, block_nums in blocks_by_rabbit.items():
+        mr_dir = day3end_mr_dir(base_dir, rid, mr_norm_dir)
+        labels = {stem: label for stem, label in
+                  rabbit_mr_labels(rid, base_dir, rename_doc_path, day, mr_norm_dir, allowed_columns).items()
+                  if label in keep_labels}
+        mr_volumes = load_mr_volumes(mr_dir, stems=labels)
+        print(f"R{rid}: {len(mr_volumes)} {day} contrast(s) loaded, shared by block(s) {block_nums}")
+        mr_ref = mr_grid_reference(mr_dir)
+        for block_num in block_nums:
+            he_arr, he_targets, metadata = load_block_he(rid, block_num, label_sources, mr_ref)
+            if show_slices:
+                plot_he_mr_slices(he_arr, mr_volumes, metadata, labels=labels,
+                                  title=f"{block_label(rid, block_num)}: H&E vs MR ({mr_norm_dir or 'raw'})")
+            yield (rid, block_num), {
+                'he_arr': he_arr, 'he_targets': he_targets, 'label_sources': label_sources,
+                'metadata': metadata, 'mr_volumes': mr_volumes, 'mr_labels': labels,
+            }
+
+
+def save_features_and_targets(df, data, out_dir, table, mr_norm_dir, block_name):
+    """Splits one block's extracted table into the MR feature CSV (no labels) and one H&E target
+    CSV per label source (vx/vy/vz + that source's {class}_fraction columns), same rows in each."""
+    target_cols = [c for c in df.columns if c in data['he_targets']]
+    features_path = os.path.join(out_dir, mr_features_csv_name(table, mr_norm_dir))
+    df.drop(columns=target_cols).to_csv(features_path, index=False)
+    print(f"{block_name}: saved {len(df):,} row(s) -> {features_path}")
+    for source in data['label_sources']:
+        prefix = f'{source}/'
+        source_cols = {c: c[len(prefix):] for c in target_cols if c.startswith(prefix)}
+        targets_path = os.path.join(out_dir, he_targets_csv_name(table, mr_norm_dir, source))
+        df[['vx', 'vy', 'vz', *source_cols]].rename(columns=source_cols).to_csv(targets_path, index=False)
+        print(f"{block_name}: saved {source} targets ({', '.join(source_cols.values())}) -> {targets_path}")
 
 
 def build_all_rabbit_tiles(rabbit_data, tile_size=224, min_he_fraction=None, min_mr_fraction=None,
@@ -571,7 +597,7 @@ def build_all_rabbit_tiles(rabbit_data, tile_size=224, min_he_fraction=None, min
     all_tiles = {}
     for key, data in rabbit_data.items():
         tiles = build_tiles(data['he_arr'], data['mr_volumes'], data['metadata'], tile_size,
-                            center_offset=center_offset, he_class_volumes=data['he_classes'])
+                            center_offset=center_offset, he_class_volumes=data['he_targets'])
         if min_he_fraction is not None:
             tiles = filter_tiles_by_he_coverage(tiles, min_he_fraction)
         if min_mr_fraction is not None:
@@ -580,19 +606,16 @@ def build_all_rabbit_tiles(rabbit_data, tile_size=224, min_he_fraction=None, min
     return all_tiles
 
 
-def voxelwise_extraction(rabbit_data, base_dir, extra_volumes_fn=None,
-                          csv_name='voxel_features_by_id.csv'):
+def voxelwise_extraction(rabbit_data, base_dir, mr_norm_dir, extra_volumes_fn=None, table='voxel'):
     """Stage 0/1a: one row per voxel with valid H&E and nonzero MR in every contrast (targets =
-    each class's fraction at the voxel), plus extra_volumes_fn(data) derived columns (not used
-    for masking) -> csv_name."""
+    each class's fraction at the voxel, per label source), plus extra_volumes_fn(data) derived
+    columns (not used for masking) -> table's MR feature CSV + one H&E target CSV per source."""
     for (rid, block_num), data in rabbit_data.items():
         extra_volumes = extra_volumes_fn(data) if extra_volumes_fn is not None else None
-        targets = {class_fraction_col(c): vol for c, vol in data['he_classes'].items()}
-        merged = extract_voxelwise_features(targets, data['mr_volumes'], extra_volumes=extra_volumes)
+        merged = extract_voxelwise_features(data['he_targets'], data['mr_volumes'], extra_volumes=extra_volumes)
         merged = rename_to_standardized_mr_columns(merged, data['mr_labels'])
-        out_path = os.path.join(block_analysis_dir(base_dir, rid, block_num), csv_name)
-        merged.to_csv(out_path, index=False)
-        print(f"{block_label(rid, block_num)}: saved {len(merged):,} row(s) -> {out_path}")
+        save_features_and_targets(merged, data, block_analysis_dir(base_dir, rid, block_num), table,
+                                  mr_norm_dir, block_label(rid, block_num))
 
 
 def _patch_coverage_ok(frac, min_fraction):
@@ -730,19 +753,18 @@ def plot_patch_samples(tiles, patch, min_patch_he_fraction, min_patch_mr_fractio
 def FMTilewiseExtraction(rabbit_data, base_dir, tile_size=224,
                           min_he_fraction=0.1, min_mr_fraction=0.1,
                           min_patch_he_fraction=0.0, min_patch_mr_fraction=0.0,
-                          patch_stride=None, csv_suffix='', embedding_divisors=None):
+                          patch_stride=None, mr_norm_dir='Normalized', embedding_divisors=None):
     """Stage 2: RadioDino embeddings per 16x16 patch, filtered by coverage AFTER embedding
     (ViT attention mixes the whole tile). Targets = each class's mean fraction over the patch's
-    H&E-covered voxels -> CSV.
+    H&E-covered voxels, per label source -> MR feature CSV + one H&E target CSV per source.
     patch_stride slides the patch grid: the tiles are re-embedded at every in-plane shift of
-    that many voxels and all shifts are pooled into their own CSV. None = one unshifted grid.
-    csv_suffix is appended to the CSV name (see RabbitPathFinder.mr_norm_csv_suffix).
+    that many voxels and all shifts are pooled into one table ('patch_stride<N>'). None = one
+    unshifted grid ('patch').
     embedding_divisors ({standardized contrast label: divisor}) scales those contrasts into
     [0, 1] for the embedding only; the patch-mean MR columns keep the unscaled values."""
     model_patch = load_model()[1]['patch']
     offsets = sliding_tile_offsets(model_patch, patch_stride or model_patch)
-    csv_name = ('patch_embeddings_by_id' if patch_stride is None else
-                f'patch_embeddings_by_id_stride{patch_stride}') + f'{csv_suffix}.csv'
+    table = 'patch' if patch_stride is None else f'patch_stride{patch_stride}'
 
     for (rid, block_num), data in rabbit_data.items():
         block_name = block_label(rid, block_num)
@@ -776,7 +798,7 @@ def FMTilewiseExtraction(rabbit_data, base_dir, tile_size=224,
                 z = tile['slice']
                 record = {
                     'vx': int(px), 'vy': int(py), 'vz': int(z),
-                    **{class_fraction_col(c): m for c, m in cov['class_means'].items()},
+                    **cov['class_means'],
                     # Saved so barely-covered patches can be down-weighted downstream.
                     'he_coverage_frac': cov['he_frac'],
                 }
@@ -800,18 +822,16 @@ def FMTilewiseExtraction(rabbit_data, base_dir, tile_size=224,
         print(f"{block_name}: {len(merged):,}/{n_patches:,} patch(es) kept "
               f"(rest dropped for empty H&E/MR coverage)")
         merged = rename_to_standardized_mr_columns(merged, data['mr_labels'])
-        out_path = os.path.join(block_analysis_dir(base_dir, rid, block_num), csv_name)
-        merged.to_csv(out_path, index=False)
-        print(f"{block_name}: saved {len(merged):,} row(s) -> {out_path} "
-              f"(block total: {time.time() - rabbit_start:.1f}s)")
+        save_features_and_targets(merged, data, block_analysis_dir(base_dir, rid, block_num), table,
+                                  mr_norm_dir, block_name)
+        print(f"{block_name}: block total {time.time() - rabbit_start:.1f}s")
 
 
 def tilewise_aggregate_extraction(rabbit_data, base_dir, tile_sizes,
-                                   min_he_fraction, min_mr_fraction, csv_suffix=''):
-    """Stage 1b: per tile, each class's mean fraction over its H&E-covered voxels (targets), mean
-    of each raw MR contrast, and PyRadiomics features.
-    One CSV per tile_size, since each size defines its own tile grid. csv_suffix is appended
-    to each CSV name (see RabbitPathFinder.mr_norm_csv_suffix)."""
+                                   min_he_fraction, min_mr_fraction, mr_norm_dir):
+    """Stage 1b: per tile, each class's mean fraction over its H&E-covered voxels (targets, per
+    label source), mean of each raw MR contrast, and PyRadiomics features.
+    One table per tile_size ('tile_size<N>'), since each size defines its own tile grid."""
     radiomics_extractor = build_radiomics_extractor()
 
     for tile_size in tile_sizes:
@@ -835,7 +855,7 @@ def tilewise_aggregate_extraction(rabbit_data, base_dir, tile_sizes,
                 z = tile['slice']
                 record = {
                     'vx': int(px), 'vy': int(py), 'vz': int(z),
-                    **{class_fraction_col(c): m for c, m in cov['class_means'].items()},
+                    **cov['class_means'],
                     'he_coverage_frac': cov['he_frac'],
                 }
                 for name, frac in cov['mr_fracs'].items():
@@ -851,18 +871,15 @@ def tilewise_aggregate_extraction(rabbit_data, base_dir, tile_sizes,
             if not records:
                 continue
 
-            merged = pd.DataFrame(records)
-            merged = rename_to_standardized_mr_columns(merged,
-                                                       rabbit_data[(rid, block_num)]['mr_labels'])
-            out_path = os.path.join(block_analysis_dir(base_dir, rid, block_num),
-                                    f'tile_features_by_id_size{tile_size}{csv_suffix}.csv')
-            merged.to_csv(out_path, index=False)
-            print(f"{block_name} (tile_size={tile_size}): saved {len(merged):,} row(s) -> {out_path}")
+            data = rabbit_data[(rid, block_num)]
+            merged = rename_to_standardized_mr_columns(pd.DataFrame(records), data['mr_labels'])
+            save_features_and_targets(merged, data, block_analysis_dir(base_dir, rid, block_num),
+                                      f'tile_size{tile_size}', mr_norm_dir, block_name)
 
 
 if __name__ == '__main__':
-    BASE_DIR = '/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData'
-    RENAME_DOC_PATH = '/Users/jbonaventura/Documents/MR_renames.numbers'
+    BASE_DIR = rabbit_data_dir()  # this machine's ceph mount (Mac or mara)
+    RENAME_DOC_PATH = os.path.join(rabbit_reg_proj_dir(), 'MR_renames.numbers')
     RABBIT_BLOCKS = load_ready_rabbit_blocks()
 
     DAY = 'day3'
@@ -870,18 +887,18 @@ if __name__ == '__main__':
     # 'Normalized_method2' (healthy-muscle ratio, fixed map scale), or '' (raw). Every output
     # CSV gets a matching suffix, so each setting keeps its own files.
     MR_NORM_DIR = 'Normalized_method2'
-    # ProjectClassPredictionsToMR.py's LABEL_SOURCE: its per-class fraction maps are the targets.
-    LABEL_SOURCE = 'R3_softmax'
-    CSV_SUFFIX = f'{mr_norm_csv_suffix(MR_NORM_DIR)}_{LABEL_SOURCE}'
+    # ProjectClassPredictionsToMR.py's label sources: each one's per-class fraction maps become
+    # its own H&E target CSV per table (named by source); the MR feature CSVs are label-free.
+    # Rows (which voxels/tiles/patches) and the tile grid come from the first source's coverage.
+    LABEL_SOURCES = ['R3_softmax', 'R4_softmax', 'R4_4class_softmax']
     TILE_SIZE = 224
     MIN_HE_FRACTION = 0.1
     MIN_MR_FRACTION = 0  # every contrast must individually clear this fraction
     # None = every contrast common to all rabbits. Voxels must be nonzero in EVERY listed
     # contrast, so fewer contrasts keeps more voxels (the T1/T2 maps have a narrow FOV).
     MR_CONTRASTS = None
-    VOXEL_CSV_NAME = ('voxel_features_by_id' if MR_CONTRASTS is None else
-                      'voxel_features_' + '_'.join(sorted(c.replace(' Day 3', '').replace(' ', '')
-                                                          for c in MR_CONTRASTS))) + f'{CSV_SUFFIX}.csv'
+    VOXEL_TABLE = ('voxel' if MR_CONTRASTS is None else
+                   'voxel_' + '_'.join(sorted(c.replace(' Day 3', '').replace(' ', '') for c in MR_CONTRASTS)))
 
     # Patch-preview settings only (not used by the real Stage 2 run). PATCH_SIZE must match
     # extract_mri_embedding.py's patch size (16) by hand.
@@ -889,7 +906,7 @@ if __name__ == '__main__':
     MIN_PATCH_HE_FRACTION = 0.0
     MIN_PATCH_MR_FRACTION = 0.0
     # Stage 2 sliding window: step (voxels) between patch grids, must divide the patch size.
-    # None = the single unshifted grid -> patch_embeddings_by_id.csv.
+    # None = the single unshifted grid (table 'patch').
     PATCH_STRIDE = 4
     # Stage 2 only: RadioDino needs [0, 1] input, but Normalized_method2's weighted contrasts are
     # ratios to healthy muscle (~1, tails to ~9). One fixed divisor per contrast for every rabbit
@@ -904,76 +921,78 @@ if __name__ == '__main__':
 
     # Per-run switches. Extraction stages overwrite their CSVs; leave off what you aren't rerunning.
     RUN_VOXELWISE = True  # Stage 0 + 1a
-    RUN_TILEWISE = True   # Stage 2
     RUN_TILEWISE_AGGREGATE = True  # Stage 1b
+    # Stage 2. PatchEmbeddingPredAndAnalysis.py still reads the old single-CSV Stage 2 tables and
+    # needs updating to the MR feature + H&E target CSVs before it can use this output.
+    RUN_TILEWISE = False
     SHOW_PLOTS = False      # tile/coverage visualization, no saving
     SHOW_PATCH_PREVIEW = False  # patch-level coverage + content preview, no embedding run
     SHOW_GRADIENT_PREVIEW = False  # original vs. gradient_magnitude(), no tiling needed
-    SHOW_HE_MR_SLICES = False  # H&E vs every loaded MR contrast, a few slices per rabbit
+    SHOW_HE_MR_SLICES = False  # H&E vs every loaded MR contrast, a few slices per block
     SHOW_SLIDING_PATCHES = False  # H&E/MR slices with the Stage 2 patches kept at a few tile shifts
 
-    rabbit_data = load_all_rabbit_data(RABBIT_BLOCKS, BASE_DIR, RENAME_DOC_PATH, LABEL_SOURCE,
-                                        day=DAY, mr_norm_dir=MR_NORM_DIR,
-                                        show_slices=SHOW_HE_MR_SLICES, contrasts=MR_CONTRASTS)
-    if SHOW_HE_MR_SLICES:
-        plt.show()
+    # One block at a time (a rabbit's MR is loaded once for all its blocks), so memory holds a
+    # single block however many blocks and label sources there are. Every enabled stage runs on
+    # a block before the next block is loaded; plot windows show per block.
+    for key, data in iter_block_data(RABBIT_BLOCKS, BASE_DIR, RENAME_DOC_PATH, LABEL_SOURCES,
+                                     day=DAY, mr_norm_dir=MR_NORM_DIR,
+                                     show_slices=SHOW_HE_MR_SLICES, contrasts=MR_CONTRASTS):
+        block = {key: data}
+        name = block_label(*key)
+        if SHOW_HE_MR_SLICES:
+            plt.show()
 
-    if SHOW_SLIDING_PATCHES:
-        for key, data in rabbit_data.items():
+        if SHOW_SLIDING_PATCHES:
             # Diagonal shifts only: all PATCH_STRIDE shifts at once is an unreadable mesh.
             shown_shifts = [(d, d) for d in range(0, PATCH_SIZE, PATCH_STRIDE or PATCH_SIZE)]
             outlines, handles = sliding_patch_outlines(data, TILE_SIZE, PATCH_SIZE, shown_shifts,
                                                        min_he_fraction=0, min_mr_fraction=0)
             fig = plot_he_mr_slices(data['he_arr'], data['mr_volumes'], data['metadata'],
                                     labels=data['mr_labels'], margin=20, patch_outlines=outlines,
-                                    title=f"{block_label(*key)}: Stage 2 patches kept at each tile shift")
+                                    title=f"{name}: Stage 2 patches kept at each tile shift")
             fig.legend(handles=handles, loc='outside right upper', fontsize=7)
-        plt.show()
-
-    if RUN_VOXELWISE:
-        voxelwise_extraction(rabbit_data, BASE_DIR, extra_volumes_fn=combined_extra_volumes,
-                              csv_name=VOXEL_CSV_NAME)
-
-    # Stage 1b runs before Stage 2 (the slow one), so stopping Stage 2 early keeps every other
-    # stage's CSVs.
-    if RUN_TILEWISE_AGGREGATE:
-        tilewise_aggregate_extraction(rabbit_data, BASE_DIR,
-                                       tile_sizes=TILE1B_SIZES,
-                                       min_he_fraction=MIN_TILE1B_HE_FRACTION,
-                                       min_mr_fraction=MIN_TILE1B_MR_FRACTION,
-                                       csv_suffix=CSV_SUFFIX)
-
-    if RUN_TILEWISE:
-        # Tile-level filters only skip tiles with no H&E/MR at all (tissue covers ~2% of a 224
-        # tile); which patches are kept is decided per patch, after embedding.
-        FMTilewiseExtraction(rabbit_data, BASE_DIR, tile_size=TILE_SIZE,
-                              min_he_fraction=0, min_mr_fraction=0,
-                              patch_stride=PATCH_STRIDE, csv_suffix=CSV_SUFFIX,
-                              embedding_divisors=EMBEDDING_DIVISORS)
-
-    if SHOW_PLOTS:
-        all_tiles = build_all_rabbit_tiles(rabbit_data, TILE_SIZE, MIN_HE_FRACTION, MIN_MR_FRACTION)
-        for key, tiles in all_tiles.items():
-            name = block_label(*key)
-            if not tiles:
-                print(f"{name}: no tiles survived filtering, skipping plots")
-                continue
-            data = rabbit_data[key]
-            plot_tile_bundles(tiles, labels=data['mr_labels'], n=5, title=name)
-            z = pick_representative_slices(tiles, n=1)[0]
-            plot_tile_grid_over_fov(data['he_arr'], data['mr_volumes'], tiles, z, TILE_SIZE,
-                                     labels=data['mr_labels'], title=name)
-
-            if SHOW_PATCH_PREVIEW:
-                plot_patch_coverage_grid(tiles, PATCH_SIZE, MIN_PATCH_HE_FRACTION,
-                                          MIN_PATCH_MR_FRACTION, labels=data['mr_labels'],
-                                          n=5, title=name)
-                plot_patch_samples(tiles, PATCH_SIZE, MIN_PATCH_HE_FRACTION,
-                                    MIN_PATCH_MR_FRACTION, labels=data['mr_labels'],
-                                    n=5, title=name)
             plt.show()
 
-    if SHOW_GRADIENT_PREVIEW:
-        for key in rabbit_data:
-            plot_gradient_comparison(rabbit_data, key)
-        plt.show()
+        if RUN_VOXELWISE:
+            voxelwise_extraction(block, BASE_DIR, MR_NORM_DIR, extra_volumes_fn=combined_extra_volumes,
+                                 table=VOXEL_TABLE)
+
+        # Stage 1b runs before Stage 2 (the slow one), so stopping Stage 2 early keeps every other
+        # stage's CSVs for this block.
+        if RUN_TILEWISE_AGGREGATE:
+            tilewise_aggregate_extraction(block, BASE_DIR,
+                                          tile_sizes=TILE1B_SIZES,
+                                          min_he_fraction=MIN_TILE1B_HE_FRACTION,
+                                          min_mr_fraction=MIN_TILE1B_MR_FRACTION,
+                                          mr_norm_dir=MR_NORM_DIR)
+
+        if RUN_TILEWISE:
+            # Tile-level filters only skip tiles with no H&E/MR at all (tissue covers ~2% of a 224
+            # tile); which patches are kept is decided per patch, after embedding.
+            FMTilewiseExtraction(block, BASE_DIR, tile_size=TILE_SIZE,
+                                 min_he_fraction=0, min_mr_fraction=0,
+                                 patch_stride=PATCH_STRIDE, mr_norm_dir=MR_NORM_DIR,
+                                 embedding_divisors=EMBEDDING_DIVISORS)
+
+        if SHOW_PLOTS:
+            tiles = build_all_rabbit_tiles(block, TILE_SIZE, MIN_HE_FRACTION, MIN_MR_FRACTION)[key]
+            if not tiles:
+                print(f"{name}: no tiles survived filtering, skipping plots")
+            else:
+                plot_tile_bundles(tiles, labels=data['mr_labels'], n=5, title=name)
+                z = pick_representative_slices(tiles, n=1)[0]
+                plot_tile_grid_over_fov(data['he_arr'], data['mr_volumes'], tiles, z, TILE_SIZE,
+                                        labels=data['mr_labels'], title=name)
+
+                if SHOW_PATCH_PREVIEW:
+                    plot_patch_coverage_grid(tiles, PATCH_SIZE, MIN_PATCH_HE_FRACTION,
+                                             MIN_PATCH_MR_FRACTION, labels=data['mr_labels'],
+                                             n=5, title=name)
+                    plot_patch_samples(tiles, PATCH_SIZE, MIN_PATCH_HE_FRACTION,
+                                       MIN_PATCH_MR_FRACTION, labels=data['mr_labels'],
+                                       n=5, title=name)
+                plt.show()
+
+        if SHOW_GRADIENT_PREVIEW:
+            plot_gradient_comparison(block, key)
+            plt.show()

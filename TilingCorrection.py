@@ -14,10 +14,9 @@ import matplotlib.patches as patches
 import cv2
 import pyvips
 import torchstain
-from aicspylibczi import CziFile
 from pylibCZIrw import czi as cziwriter
 
-from TileUtils import make_tissue_mask, swap_channel_order, CSV_CZI_lookup
+from TileUtils import make_tissue_mask, downsample_tile, CziScene, CSV_CZI_lookup
 
 CEPH_BASE = next(p for p in ("/System/Volumes/Data/ceph/hifu", "/ceph/hifu") if os.path.isdir(p))
 
@@ -69,7 +68,7 @@ SHOW_PLOTS = False  # master switch for every plt.show() in the batch run below 
                      # to True to bring back the background-tile overlay, reconstructed-
                      # slide, roundtrip-verification, and (if also True) deep diagnostic
                      # fit/tile inspection plots for troubleshooting
-BACKGROUND_BRIGHTNESS_THRESHOLD = 200  # mean RGB a "0% tissue" tile crop must clear to
+BACKGROUND_BRIGHTNESS_THRESHOLD = 190  # mean RGB a "0% tissue" tile crop must clear to
                                         # count as clean white background rather than a
                                         # dark anomaly (out-of-focus corner, shadow, etc.)
 NORMALIZATION_PREVIEW_SCALE = 1 / 16   # whole-slide preview used for Macenko stain-vector
@@ -115,16 +114,6 @@ def normalize_tile_fixed_source(tile_rgb, source_HE, source_maxC, Io=240, beta=0
     return np.reshape(Inorm.T, (h, w, c)).astype(np.uint8)
 
 
-def read_downsampled_mosaic(czifile, scale_factor):
-    bbox = czifile.get_mosaic_bounding_box()
-    img = czifile.read_mosaic(
-        C=0, scale_factor=scale_factor,
-        region=(bbox.x, bbox.y, bbox.w, bbox.h),
-        background_color=(1, 1, 1),
-    )[0, :, :, :]
-    return swap_channel_order(img), bbox
-
-
 def tile_rect_in_downsampled(tile_bbox, mosaic_bbox, scale_factor, img_shape):
     # Tile bboxes are given in full-res absolute coordinates, and the mosaic's own
     # origin is not (0,0) (can be negative) - so make the tile rect relative to the
@@ -141,11 +130,11 @@ def tile_rect_in_downsampled(tile_bbox, mosaic_bbox, scale_factor, img_shape):
 
 #Gather a few background tiles
 def find_background_tiles(path, scale_factor=scale_factor):
-    czifile = CziFile(path)
-    img, mosaic_bbox = read_downsampled_mosaic(czifile, scale_factor)
+    czifile = CziScene(path)
+    img, mosaic_bbox = czifile.read_downsampled(scale_factor), czifile.bbox
     mask = make_tissue_mask(img)
 
-    tile_bboxes = czifile.get_all_mosaic_tile_bounding_boxes(C=0)
+    tile_bboxes = czifile.tile_bounding_boxes()
     background_tiles = []
     tissue_tiles = []
     dark_anomaly_tiles = []
@@ -233,20 +222,13 @@ def plot_tile_grid(img, tiles, title=None):
     plt.show()
 
 
-def load_raw_tile(czifile, m_index):
-    # read_image has no scale_factor - always native/full resolution (unlike read_mosaic),
-    # and reads straight from that tile's subblock, with no stitching/blending from neighbors
-    tile_img, _ = czifile.read_image(M=m_index, C=0)
-    return swap_channel_order(np.squeeze(tile_img))
-
-
 def plot_raw_tile_grid(path, tiles, title=None):
-    czifile = CziFile(path)
+    czifile = CziScene(path)
     cols = len(tiles)
     fig, axes = plt.subplots(1, cols, figsize=(3 * cols, 3))
     axes = np.atleast_1d(axes)
     for ax, tile in zip(axes, tiles):
-        tile_img = load_raw_tile(czifile, tile["m_index"])
+        tile_img = czifile.read_tile(tile["m_index"])
         ax.imshow(tile_img)
         ax.set_title(f"M={tile['m_index']}")
         ax.axis("off")
@@ -257,20 +239,20 @@ def plot_raw_tile_grid(path, tiles, title=None):
 def build_background_stamp(path, background_tiles):
     # Stays uint8 rather than casting to float up front - a few hundred raw tiles
     # stacked is already a meaningful chunk of memory, no need to quadruple it.
-    czifile = CziFile(path)
-    stack = np.stack([load_raw_tile(czifile, tile["m_index"]) for tile in background_tiles], axis=0)
+    czifile = CziScene(path)
+    stack = np.stack([czifile.read_tile(tile["m_index"]) for tile in background_tiles], axis=0)
     median_map = np.median(stack, axis=0)
     std_map = np.std(stack, axis=0)
     return median_map, std_map
 
 
 def plot_tiles_vs_median(path, tiles, median_map, title=None):
-    czifile = CziFile(path)
+    czifile = CziScene(path)
     cols = len(tiles)
     fig, axes = plt.subplots(3, cols, figsize=(3 * cols, 9))
     row_labels = ["raw tile", "median map", "diff (+128 offset)"]
     for col, tile in enumerate(tiles):
-        tile_img = load_raw_tile(czifile, tile["m_index"]).astype(np.int16)
+        tile_img = czifile.read_tile(tile["m_index"]).astype(np.int16)
         diff_display = np.clip(tile_img - median_map.astype(np.int16) + 128, 0, 255).astype(np.uint8)
 
         axes[0, col].imshow(tile_img.astype(np.uint8))
@@ -362,12 +344,12 @@ def apply_flatfield_correction(tile_img, fitted_surface, target=255):
 
 
 def plot_correction_comparison(path, tiles, fitted_surface, title=None):
-    czifile = CziFile(path)
+    czifile = CziScene(path)
     cols = len(tiles)
     fig, axes = plt.subplots(2, cols, figsize=(3 * cols, 6))
     row_labels = ["raw tile", "corrected"]
     for col, tile in enumerate(tiles):
-        raw_tile = load_raw_tile(czifile, tile["m_index"])
+        raw_tile = czifile.read_tile(tile["m_index"])
         corrected_tile = apply_flatfield_correction(raw_tile, fitted_surface)
 
         axes[0, col].imshow(raw_tile)
@@ -386,28 +368,20 @@ def plot_correction_comparison(path, tiles, fitted_surface, title=None):
     plt.show()
 
 
-def downsample_tile(tile_img, scale_factor):
-    # INTER_AREA is the standard choice for shrinking - area-averages rather than
-    # naively sampling, avoiding aliasing when reducing by a large factor like 20x
-    new_w = max(1, int(round(tile_img.shape[1] * scale_factor)))
-    new_h = max(1, int(round(tile_img.shape[0] * scale_factor)))
-    return cv2.resize(tile_img, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
-
 def reconstruct_corrected_slide(path, coeffs_per_channel, scale_factor=scale_factor, target=255):
     # Downsamples + corrects every tile individually, then pastes each into an output
     # canvas at its own scaled bbox position - later tiles simply overwrite earlier
     # ones in overlap regions, no blending, matching how read_mosaic itself appears
     # to place tiles (per visual inspection - no blending visible at the seams).
-    czifile = CziFile(path)
-    mosaic_bbox = czifile.get_mosaic_bounding_box()
+    czifile = CziScene(path)
+    mosaic_bbox = czifile.bbox
     canvas_w = int(round(mosaic_bbox.w * scale_factor))
     canvas_h = int(round(mosaic_bbox.h * scale_factor))
     canvas = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
 
     correction_surface = None  # built once we know the downsampled tile size, reused after
-    for tile_info, tile_bbox in czifile.get_all_mosaic_tile_bounding_boxes(C=0).items():
-        raw_tile = load_raw_tile(czifile, tile_info.m_index)
+    for tile_info, tile_bbox in czifile.tile_bounding_boxes().items():
+        raw_tile = czifile.read_tile(tile_info.m_index)
         ds_tile = downsample_tile(raw_tile, scale_factor)
         if correction_surface is None or correction_surface.shape[:2] != ds_tile.shape[:2]:
             correction_surface = evaluate_flatfield_surface(coeffs_per_channel, ds_tile.shape[0], ds_tile.shape[1])
@@ -532,8 +506,8 @@ def write_corrected_czi(path, coeffs_per_channel, output_path, scale_factor=scal
     # writes as RGB directly. tiffsave's xres/yres are documented in pixels/mm
     # (confirmed via pyvips.Image.tiffsave docstring), unlike pylibCZIrw's
     # write_metadata which silently expected meters despite its docstring.
-    czifile = CziFile(path)
-    mosaic_bbox = czifile.get_mosaic_bounding_box()
+    czifile = CziScene(path)
+    mosaic_bbox = czifile.bbox
     canvas_w = int(round(mosaic_bbox.w * scale_factor))
     canvas_h = int(round(mosaic_bbox.h * scale_factor))
 
@@ -544,8 +518,8 @@ def write_corrected_czi(path, coeffs_per_channel, output_path, scale_factor=scal
     print(f"Flat-field correcting {os.path.basename(path)}...")
     flatfield_array = np.full((canvas_h, canvas_w, 3), 255, dtype=np.uint8)
     correction_surface = None
-    for tile_info, tile_bbox in czifile.get_all_mosaic_tile_bounding_boxes(C=0).items():
-        raw_tile = load_raw_tile(czifile, tile_info.m_index)
+    for tile_info, tile_bbox in czifile.tile_bounding_boxes().items():
+        raw_tile = czifile.read_tile(tile_info.m_index)
         ds_tile = downsample_tile(raw_tile, scale_factor)
         if correction_surface is None or correction_surface.shape[:2] != ds_tile.shape[:2]:
             correction_surface = evaluate_flatfield_surface(coeffs_per_channel, ds_tile.shape[0], ds_tile.shape[1])

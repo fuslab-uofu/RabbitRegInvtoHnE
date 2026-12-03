@@ -20,8 +20,8 @@ STAGE_FAMILIES = [
     ('Stage 0', r'stage0$', lambda m: 'raw MR'),
     ('Stage 1a', r'stage1a$', lambda m: 'all features'),
     ('Stage 1a', r'stage1a_(2d|3d)_r(\d+)$', lambda m: f'{m[1].upper()} r{m[2]} only'),
-    ('Stage 1b', r'stage1b_mean_tile(\d+)$', lambda m: f'tile {m[1]} mean MR'),
-    ('Stage 1b', r'stage1b_tile(\d+)$', lambda m: f'tile {m[1]}'),
+    # Mean-alone baseline and radiomics in one pattern so each tile size's pair sits together.
+    ('Stage 1b', r'stage1b_(?:(mean)_)?tile(\d+)$', lambda m: f'tile {m[2]} mean MR' if m[1] else f'tile {m[2]}'),
     ('Stage 2', r'stage2_patchmean$', lambda m: 'patch mean MR'),
     ('Stage 2', r'stage2_pca(\d+)$', lambda m: f'{m[1]} PCs'),
     ('Stage 2 one grid', r'stage2_unstaggered_patchmean$', lambda m: 'patch mean MR'),
@@ -45,14 +45,23 @@ def load_metrics(run_dir):
     return metrics
 
 
+def stage_sort_key(match):
+    """Numbers ascending first, so runs of the same size sit together, then text groups, with a
+    matched optional group (e.g. 'mean') before an unmatched one."""
+    groups = match.groups()
+    numbers = [int(g) for g in groups if g is not None and g.isdigit()]
+    texts = [(g is None, g or '') for g in groups if g is None or not g.isdigit()]
+    return numbers, texts
+
+
 def stage_order(stages):
     """[(stage, family label, tick label)] for the stages present, in STAGE_FAMILIES order
-    (numbers ascending within a family)."""
+    (sorted by stage_sort_key within a family)."""
     ordered = []
     for family, pattern, tick in STAGE_FAMILIES:
         matches = [(s, re.match(pattern, s)) for s in stages]
         matches = [(s, m) for s, m in matches if m]
-        matches.sort(key=lambda sm: [int(g) if g.isdigit() else g for g in sm[1].groups()])
+        matches.sort(key=lambda sm: stage_sort_key(sm[1]))
         ordered += [(s, family, tick(m)) for s, m in matches]
     unplaced = set(stages) - {s for s, _, _ in ordered}
     if unplaced:
@@ -62,7 +71,7 @@ def stage_order(stages):
 
 def plot_technique_summary(summary, metric, model, held_out):
     """One panel per CV mode: x = technique (grouped by stage family), y = metric, a dodged
-    marker per class."""
+    marker per class, with ± SD error bars when summary has an 'sd' column."""
     order = stage_order(summary['stage'].unique())
     x_of = {s: i for i, (s, _, _) in enumerate(order)}
     cvs = [cv for cv in CV_TITLES if cv in summary['cv'].unique()]
@@ -82,6 +91,9 @@ def plot_technique_summary(summary, metric, model, held_out):
             color, marker = CLASS_STYLES[cls]
             rows = summary[(summary['cv'] == cv) & (summary['class'] == cls)]
             x = np.array([x_of[s] for s in rows['stage']]) + (j - (len(classes) - 1) / 2) * 0.22
+            if 'sd' in rows:
+                ax.errorbar(x, rows[metric], yerr=rows['sd'], fmt='none', ecolor=color, elinewidth=1,
+                            capsize=2, zorder=2)
             ax.scatter(x, rows[metric], color=color, marker=marker, s=64, edgecolor='white', linewidth=1.2,
                        zorder=3, label=CLASS_LABELS[cls])
         ax.set_title(CV_TITLES[cv], loc='left', fontsize=11)
@@ -111,6 +123,9 @@ if __name__ == '__main__':
     MODEL = 'xgboost'  # 'rf', 'xgboost' or 'linear'
     METRIC = 'spearman_rho'  # any metrics.csv column: r2, rmse, mae, pearson_r, spearman_rho
     HELD_OUT = 'pooled'  # 'pooled' = all held-out voxels/tiles/patches scored together
+    # True plots the mean ± SD of the per-fold scores (one per held-out rabbit or block) instead
+    # of HELD_OUT. Not centred on the pooled score: the fold mean can sit well below it.
+    SHOW_FOLD_SPREAD = False
     SHOW_FIGURE = False
 
     run_dir = prediction_run_dir(LABEL_SOURCE, MR_NORM_DIR)
@@ -118,15 +133,23 @@ if __name__ == '__main__':
     os.makedirs(out_dir, exist_ok=True)
 
     metrics = load_metrics(run_dir)
-    summary = metrics[(metrics['model'] == MODEL) & (metrics['held_out'] == HELD_OUT)]
-    summary = summary[['cv', 'stage', 'class', METRIC]]
-    name = f'{MODEL}_{HELD_OUT}_{METRIC}'
-    table = summary.pivot_table(index='stage', columns=['cv', 'class'], values=METRIC)
+    model_rows = metrics[metrics['model'] == MODEL]
+    if SHOW_FOLD_SPREAD:
+        folds = model_rows[model_rows['held_out'] != 'pooled']
+        summary = folds.groupby(['cv', 'stage', 'class'])[METRIC].agg(['mean', 'std']).reset_index()
+        summary = summary.rename(columns={'mean': METRIC, 'std': 'sd'})
+        held_out = 'fold-mean'
+    else:
+        summary = model_rows[model_rows['held_out'] == HELD_OUT][['cv', 'stage', 'class', METRIC]]
+        held_out = HELD_OUT
+    name = f'{MODEL}_{held_out}_{METRIC}'
+    table = summary.pivot_table(index='stage', columns=['cv', 'class'],
+                                values=[METRIC, 'sd'] if SHOW_FOLD_SPREAD else METRIC)
     table = table.reindex([s for s, _, _ in stage_order(summary['stage'].unique())])
     table.to_csv(os.path.join(out_dir, f'{name}.csv'), float_format='%.3f')
     print(table.round(3).to_string())
 
-    fig = plot_technique_summary(summary, METRIC, MODEL, HELD_OUT)
+    fig = plot_technique_summary(summary, METRIC, MODEL, held_out)
     fig_path = os.path.join(out_dir, f'{name}.png')
     fig.savefig(fig_path, dpi=200, bbox_inches='tight')
     print(f"Saved {fig_path} and its table {name}.csv")

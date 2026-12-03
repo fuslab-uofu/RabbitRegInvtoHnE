@@ -1,4 +1,3 @@
-from aicspylibczi import CziFile
 import numpy as np
 import matplotlib.pyplot as plt
 from PIL import Image
@@ -8,7 +7,7 @@ import pandas as pd
 import math
 import ast
 
-from TileUtils import swap_channel_order
+from TileUtils import CziScene
 
 #Now to add pointing so we can go from rabbit number and block to all of this-
 rab_ID='R23-295'
@@ -69,11 +68,7 @@ for file in os.listdir(czi_dirpath):
                 continue
         print(f"Matched '{file}' -> label '{HnE_Label}', image_tag '{image_tag}'")
 
-        czifile = CziFile(full_path)
-
-        bbox = czifile.get_mosaic_bounding_box()
-        czi_img = czifile.read_mosaic(C=0, scale_factor=1/20, region=(bbox.x, bbox.y, bbox.w, bbox.h), background_color=(1,1,1))[0,:,:,:]
-        czi_img = swap_channel_order(czi_img)
+        czi_img = CziScene(full_path).read_downsampled(1/20)
         # plt.imshow(czi_img)
         # plt.show()
 

@@ -196,9 +196,16 @@ def build_b_and_Q_from_tile_features(RabbitID, Block, RabbitFolder, feature_cols
 
     feature_csv_dir: if given, feature_cols are read from that folder's per-slide
     {czi_stem}_corrected_fullres_pred.csv (box-corner prediction CSVs, e.g. class
-    probabilities) instead of the slide's QuPath cellcount CSV.
+    probabilities) instead of the slide's QuPath cellcount CSV. A dict
+    {source: folder} reads several such sources in one pass (the registration work is
+    shared); feature_cols are then (source, column) pairs, which are also the result keys.
     """
     need_predictions = any(t is not None for t in thresholds)
+    # feature -> (prediction-CSV folder or None for the cellcount CSV, column in that CSV)
+    if isinstance(feature_csv_dir, dict):
+        feature_specs = {f: (feature_csv_dir[f[0]], f[1]) for f in feature_cols}
+    else:
+        feature_specs = {f: (feature_csv_dir, f) for f in feature_cols}
 
     Block_str = f'Block{Block:02d}'
     rabbase = os.path.join(RabbitFolder, RabbitID)
@@ -243,17 +250,20 @@ def build_b_and_Q_from_tile_features(RabbitID, Block, RabbitFolder, feature_cols
 
         CZI_filepath = CSV_CZI_lookup(RabbitID, Block_str, img_number, ceph_base=ceph_base)
         czi_stem = os.path.splitext(os.path.basename(CZI_filepath))[0]
-        if feature_csv_dir is None:
-            csv_path = os.path.join(analysis_dir, f'{czi_stem}_corrected_fullres-cellcount-tile224px.csv')
-        else:
-            csv_path = os.path.join(feature_csv_dir, f'{czi_stem}_corrected_fullres_pred.csv')
-        if not os.path.exists(csv_path):
-            print(f"  IMG{img_number} ({czi_stem}): no feature CSV at {csv_path} -- skipping")
+        csv_paths = {csv_dir: (os.path.join(analysis_dir, f'{czi_stem}_corrected_fullres-cellcount-tile224px.csv')
+                               if csv_dir is None else
+                               os.path.join(csv_dir, f'{czi_stem}_corrected_fullres_pred.csv'))
+                     for csv_dir, _ in feature_specs.values()}
+        missing_csvs = [p for p in csv_paths.values() if not os.path.exists(p)]
+        if len(missing_csvs) == len(csv_paths):
+            print(f"  IMG{img_number} ({czi_stem}): no feature CSV at {missing_csvs[0]} -- skipping")
             continue
-        load_lookup = load_tile_feature_lookup if feature_csv_dir is None else load_tile_box_lookup
-        tile_lookups = {f: load_lookup(csv_path, f) for f in feature_cols}
-        # Every feature comes from the same CSV rows, so they share one tile index.
-        tile_lookup = tile_lookups[feature_cols[0]]
+        if missing_csvs:
+            # Projecting the slide for some sources only would give the sources different coverage.
+            raise FileNotFoundError(f"{czi_stem}: feature CSV missing for some sources only: {missing_csvs}")
+        tile_lookups = {f: (load_tile_feature_lookup if csv_dir is None else load_tile_box_lookup)(
+                            csv_paths[csv_dir], col)
+                        for f, (csv_dir, col) in feature_specs.items()}
 
         q_lookup = None
         if need_predictions:
@@ -266,7 +276,8 @@ def build_b_and_Q_from_tile_features(RabbitID, Block, RabbitFolder, feature_cols
                     f"here means something upstream broke, not a normal gap to skip over."
                 )
             q_lookup = load_clean_q_lookup(pred_csv_path, pi_clean)
-            missing = tile_lookup.index.difference(q_lookup.index)
+            missing = next((m for m in (lookup.index.difference(q_lookup.index)
+                                        for lookup in tile_lookups.values()) if len(m) > 0), [])
             if len(missing) > 0:
                 raise RuntimeError(
                     f"{czi_stem}: {len(missing)} tile(s) in the feature CSV have no matching row "
@@ -290,11 +301,12 @@ def build_b_and_Q_from_tile_features(RabbitID, Block, RabbitFolder, feature_cols
 
         log_bits = []
         for threshold in thresholds:
-            admitted = (np.ones(len(tile_lookup), dtype=bool) if threshold is None
-                        else tile_lookup.index.isin(q_lookup.index[q_lookup >= threshold]))
             for feature_col in feature_cols:
-                b_vals, b_weight = bilinear_tile_pull(x_full, y_full, tile_size,
-                                                      tile_lookups[feature_col][admitted])
+                lookup = tile_lookups[feature_col]
+                # Per feature, since sources read from different CSVs need not share tile rows.
+                admitted = (np.ones(len(lookup), dtype=bool) if threshold is None
+                            else lookup.index.isin(q_lookup.index[q_lookup >= threshold]))
+                b_vals, b_weight = bilinear_tile_pull(x_full, y_full, tile_size, lookup[admitted])
                 b_native = b_vals.reshape(H_ds, W_ds).T[::4, ::4]
                 b_weight_native = b_weight.reshape(H_ds, W_ds).T[::4, ::4]
                 sx, sy = b_native.shape
