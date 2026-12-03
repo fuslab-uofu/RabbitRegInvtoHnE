@@ -77,8 +77,9 @@ def day3end_mr_dir(base_dir, rabbit_id, mr_norm_dir):
 
 
 def class_predictions_dir(rabbit_id, block_num, label_source):
-    """ProjectClassPredictionsToMR.py's output folder for one block and label source."""
-    return (Path(__file__).parent / 'TestData' /
+    """ProjectClassPredictionsToMR.py's output folder for one block and label source, under
+    ProjectedHnEMaps/ on this machine's ceph mount."""
+    return (Path(rabbit_reg_proj_dir()) / 'ProjectedHnEMaps' /
             f'R{rabbit_id}_Block{block_num:02d}_ClassPredictions_{label_source}')
 
 
