@@ -232,7 +232,7 @@ def run_stage(stage, RabbitID, Block, RabbitFolder):
 
 #Set which Rabbit we want, RabbitData is where it all lives, folder structure matters here->
 RabbitFolder='/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData'
-RabbitID="R24-240"
+RabbitID="R24-082"
 Block = 4  # not used by InVivoToExVivo or AllReadyBlocks
 
 #Which step to re-prep for LandMarker. Only rerun after redoing that step's Slicer affine->

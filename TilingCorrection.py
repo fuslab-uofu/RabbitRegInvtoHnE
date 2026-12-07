@@ -16,7 +16,7 @@ import pyvips
 import torchstain
 from pylibCZIrw import czi as cziwriter
 
-from TileUtils import make_tissue_mask, downsample_tile, CziScene, CSV_CZI_lookup
+from TileUtils import make_tissue_mask, downsample_tile, CziScene, CSV_CZI_lookup, CSV_HnE_label_lookup
 
 CEPH_BASE = next(p for p in ("/System/Volumes/Data/ceph/hifu", "/ceph/hifu") if os.path.isdir(p))
 
@@ -32,6 +32,9 @@ RABBIT_BLOCKS = [
     # ("R24-058", 6),
     # ("R24-240", 3),
 ]
+# H&E labels (e.g. ["4a", "5a"]) to restrict the run to, applied to every block above - None
+# runs every registered slide. For redoing a few slides without re-running the whole block.
+ONLY_LABELS = None
 
 def registered_czi_paths(rabbit_id, block_no, ceph_base=CEPH_BASE):
     block = f"Block{block_no:02d}"
@@ -44,6 +47,9 @@ def registered_czi_paths(rabbit_id, block_no, ceph_base=CEPH_BASE):
     paths = []
     for fname in reg_filenames:
         img_number = re.search(r"\d+", fname).group()
+        if (ONLY_LABELS is not None and
+                CSV_HnE_label_lookup(rabbit_id, block, img_number, ceph_base=ceph_base) not in ONLY_LABELS):
+            continue
         paths.append(CSV_CZI_lookup(rabbit_id, block, img_number, ceph_base=ceph_base))
     return paths
 

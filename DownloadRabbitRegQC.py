@@ -7,8 +7,8 @@ from RabbitPathFinder import find_all_the_paths
 #Set which Rabbit and Block we want to pull down, and where to put it->
 SourceRabbitFolder = '/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData'
 DestRabbitFolder = '/Users/jbonaventura/Downloads/RabbitHomework/InVtoBF/RabbitData'
-RabbitID = "R24-240"
-Block = 4
+RabbitID = "R24-082"
+Block = 6
 
 #Pulls what RabbitPathFinder.find_all_the_paths() actually uses for the
 #InVivo->ExVivo->ExVivoBlock->BlockFace chain (volumes, RegTransforms, RegDataOut,

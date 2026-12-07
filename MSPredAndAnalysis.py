@@ -19,8 +19,8 @@ from MultiRabAnalysis import build_model
 from CombineBlockNiftis import mean_over_blocks
 from PullMRFeaturesByVoxel import mr_grid_reference
 from RabbitPathFinder import (block_analysis_dir, block_label, class_fraction_col, day3end_mr_dir,
-                              load_ready_rabbit_blocks, mr_norm_csv_suffix, prediction_run_dir,
-                              rabbit_data_dir)
+                              he_targets_csv_name, load_ready_rabbit_blocks, mr_features_csv_name,
+                              mr_norm_csv_suffix, prediction_run_dir, rabbit_data_dir)
 
 # One analysed rabbit block's rows; a rabbit with several analysed blocks has one table per block.
 # targets = {column: values} for every target column loaded; target = the one in use (select_target).
@@ -40,19 +40,34 @@ def valid_row_mask(mr_features, target):
 
 
 def load_rabbit_table(rabbit_id, block_num, base_dir, csv_name, target_cols,
-                      min_he_coverage=None, min_mr_coverage=None):
+                      min_he_coverage=None, min_mr_coverage=None, targets_csv_name=None):
     """Load one rabbit block's table (one row per voxel, tile or patch, from ExtractMRFeatures.py).
+    targets_csv_name: the block's H&E target CSV for csv_name's MR feature CSV (same rows, see
+    ExtractMRFeatures.save_features_and_targets), whose target columns are attached to it; None =
+    csv_name already holds the targets.
     Every column except vx/vy/vz, the target_cols, the '*_coverage_frac' columns and every H&E
     class '*_fraction' column is an MR predictor (so loading a subset of the classes never makes
     the other classes' fractions predictors). target starts as target_cols[0]; select_target
     switches it. Tile/patch rows below min_he_coverage, or below min_mr_coverage in any contrast,
     are dropped."""
     name = block_label(rabbit_id, block_num)
-    path = os.path.join(block_analysis_dir(base_dir, rabbit_id, block_num), csv_name)
+    block_dir = block_analysis_dir(base_dir, rabbit_id, block_num)
+    path = os.path.join(block_dir, csv_name)
     if not os.path.exists(path):
         print(f"No {csv_name} for {name}, skipping.")
         return None
     df = pd.read_csv(path)
+    if targets_csv_name is not None:
+        targets_path = os.path.join(block_dir, targets_csv_name)
+        if not os.path.exists(targets_path):
+            print(f"No {targets_csv_name} for {name}, skipping.")
+            return None
+        targets_df = pd.read_csv(targets_path)
+        keys = ['vx', 'vy', 'vz']
+        if len(targets_df) != len(df) or not (targets_df[keys].to_numpy() == df[keys].to_numpy()).all():
+            raise ValueError(f"{name}: {targets_csv_name} rows don't match {csv_name} row for row "
+                             f"(stale or mixed-up extraction outputs?)")
+        df = pd.concat([df, targets_df.drop(columns=keys)], axis=1)
     coverage_cols = [c for c in df.columns if c.endswith('_coverage_frac')]
     n_rows = len(df)
     if min_he_coverage is not None:
@@ -78,6 +93,25 @@ def load_rabbit_table(rabbit_id, block_num, base_dir, csv_name, target_cols,
         vz=df['vz'].to_numpy(),
         targets=targets,
     )
+
+
+def target_class_names(base_dir, rabbit_blocks, targets_csv_name):
+    """The H&E classes ('muscle', ...) in every block's targets_csv_name, from their
+    '{class}_fraction' header columns. Blocks without the file are skipped; stops if two blocks'
+    classes differ."""
+    classes_by_block = {}
+    for rabbit_id, block_num in rabbit_blocks:
+        path = os.path.join(block_analysis_dir(base_dir, rabbit_id, block_num), targets_csv_name)
+        if os.path.exists(path):
+            columns = pd.read_csv(path, nrows=0).columns
+            classes_by_block[block_label(rabbit_id, block_num)] = [
+                c.removesuffix('_fraction') for c in columns if c.endswith('_fraction')]
+    if not classes_by_block:
+        raise FileNotFoundError(f"No block has {targets_csv_name}")
+    distinct = {tuple(classes) for classes in classes_by_block.values()}
+    if len(distinct) > 1:
+        raise ValueError(f"Blocks' {targets_csv_name} classes differ: {classes_by_block}")
+    return list(distinct.pop())
 
 
 def select_target(tables, target_col):
@@ -748,18 +782,20 @@ def plot_raw_feature_scatter(tables, corr, pooled=False, points_per_rabbit=3000,
 
 if __name__ == '__main__':
     BASE_DIR = rabbit_data_dir()  # this machine's ceph mount (Mac or mara)
-    RABBIT_BLOCKS = load_ready_rabbit_blocks()
+    # (rabbit ID without 'R', block) pairs from ReadyRabbits.csv to leave out of this run, e.g. the
+    # 5 blocks added in December for the original 12-block set:
+    # [('24-240', 1), ('24-240', 2), ('24-240', 4), ('24-103', 7), ('24-103', 8)]
+    EXCLUDED_BLOCKS = []
+    RABBIT_BLOCKS = [b for b in load_ready_rabbit_blocks() if b not in EXCLUDED_BLOCKS]
     FEATURE_COL = 'mean_Nucleus_Hematoxylin_OD_mean'
     # What to predict: 'he_feature' = FEATURE_COL from older (RL_iter1-target) voxel tables;
     # 'class_fractions' = each class's per-voxel fraction column (one CV run per class).
     TARGET = 'class_fractions'
-    CLASS_LABEL_SOURCE = 'R3_softmax'  # ExtractMRFeatures.py's LABEL_SOURCE
-    CLASS_NAMES = ['muscle', 'immune_cells', 'necrotic_tissue']
-    # Must match ExtractMRFeatures.py's MR_NORM_DIR (CSV names carry it and the label source).
+    # One of ExtractMRFeatures.py's LABEL_SOURCES ('R3_softmax', 'R4_softmax', 'R4_4class_softmax');
+    # the classes modelled are the ones in its H&E target CSVs.
+    LABEL_SOURCE = 'R3_softmax'
+    # Must match ExtractMRFeatures.py's MR_NORM_DIR (CSV names carry it).
     MR_NORM_DIR = 'Normalized_method2'
-    CSV_SUFFIX = mr_norm_csv_suffix(MR_NORM_DIR) + (f'_{CLASS_LABEL_SOURCE}' if TARGET == 'class_fractions' else '')
-    TARGET_COLS = ([FEATURE_COL] if TARGET == 'he_feature' else
-                   [class_fraction_col(c) for c in CLASS_NAMES])
     MODEL_TYPES = ['rf', 'xgboost', 'linear']
     METRIC_NAMES = ['r2', 'rmse', 'mae', 'pearson_r', 'spearman_rho']
     # Stages to model, in order (Stage 2 runs in PatchEmbeddingPredAndAnalysis.py):
@@ -772,8 +808,21 @@ if __name__ == '__main__':
     #   'stage1b_mean' = tile-mean MR only on the same tiles, the baseline stage1b's radiomics must beat.
     STAGES = ['stage0', 'stage1a', 'stage1b']
     TILE1B_SIZE = 16  # one of ExtractMRFeatures.py's TILE1B_SIZES (3, 7, 11, 16)
-    STAGE_CSV_NAMES = {'voxel': f'voxel_features_by_id{CSV_SUFFIX}.csv',
-                       'tile': f'tile_features_by_id_size{TILE1B_SIZE}{CSV_SUFFIX}.csv'}
+    # Per table kind: (CSV with the MR predictors, CSV with the targets or None if the first has them).
+    if TARGET == 'he_feature':
+        CSV_SUFFIX = mr_norm_csv_suffix(MR_NORM_DIR)
+        STAGE_CSV_NAMES = {'voxel': (f'voxel_features_by_id{CSV_SUFFIX}.csv', None),
+                           'tile': (f'tile_features_by_id_size{TILE1B_SIZE}{CSV_SUFFIX}.csv', None)}
+        TARGET_COLS = [FEATURE_COL]
+    elif TARGET == 'class_fractions':
+        STAGE_CSV_NAMES = {kind: (mr_features_csv_name(table, MR_NORM_DIR),
+                                  he_targets_csv_name(table, MR_NORM_DIR, LABEL_SOURCE))
+                           for kind, table in [('voxel', 'voxel'), ('tile', f'tile_size{TILE1B_SIZE}')]}
+        CLASS_NAMES = target_class_names(BASE_DIR, RABBIT_BLOCKS, STAGE_CSV_NAMES['voxel'][1])
+        TARGET_COLS = [class_fraction_col(c) for c in CLASS_NAMES]
+        print(f"{LABEL_SOURCE} classes: {CLASS_NAMES}")
+    else:
+        raise ValueError(f"Unknown TARGET {TARGET!r}")
     # Correlation tables (voxel table) always run; CV models only when RUN_MODELS is True.
     CORR_VALUE = 'spearman_rho'  # or 'pearson_r'
     RUN_MODELS = True
@@ -782,18 +831,22 @@ if __name__ == '__main__':
     CV_MODE = 'loro'
     RUN_PCA = True  # pooled PCA of the voxel table's MR features, saved for building figures
     SHOW_CORR_PLOTS = True  # correlation dot plot + raw MR vs H&E scatter (per block and pooled)
-    # Outputs go to RadPathPredictions/<label source or FEATURE_COL>_<MR_NORM_DIR>/ on ceph: one
-    # <stage>_<CV_MODE> folder per stage (metrics, predictions/, figures/) plus correlations_pca/.
-    # Rerunning a stage with the same CV_MODE replaces that folder's outputs.
+    # Outputs go to RadPathPredictions/<label source or FEATURE_COL>_<MR_NORM_DIR>_<N>blocks/ on ceph
+    # (N = blocks loaded): one <stage>_<CV_MODE> folder per stage (metrics, predictions/, figures/)
+    # plus correlations_pca/. Rerunning a stage with the same CV_MODE and blocks replaces its outputs.
     SHOW_FIGURES = False  # False = save figures only, so the run never pauses on plot windows
 
-    def load_feature_tables(csv_name):
-        """Every ready block's table from csv_name, restricted to the predictors all blocks share."""
+    def load_feature_tables(csv_name, targets_csv_name):
+        """Every ready block's table from csv_name (+ targets_csv_name), restricted to the
+        predictors all blocks share."""
         loaded = []
         for rabbit_id, block_num in RABBIT_BLOCKS:
-            t = load_rabbit_table(rabbit_id, block_num, BASE_DIR, csv_name, TARGET_COLS)
+            t = load_rabbit_table(rabbit_id, block_num, BASE_DIR, csv_name, TARGET_COLS,
+                                  targets_csv_name=targets_csv_name)
             if t is not None:
                 loaded.append(t)
+        print(f"--- {len(loaded)} block(s) loaded from {csv_name}: "
+              f"{', '.join(table_label(t) for t in loaded)} ---")
         print(f"--- Predictor standardization ({csv_name}) ---")
         return restrict_tables_to_common_predictors(loaded, predictor_standardization(loaded))
 
@@ -801,11 +854,11 @@ if __name__ == '__main__':
         raise ValueError("Stage 2 runs in PatchEmbeddingPredAndAnalysis.py; remove it from STAGES here")
     # Only the tables some stage (or the voxel correlations/PCA) needs are loaded.
     needed_tables = {STAGE_TABLES[s] for s in STAGES} | {'voxel'}
-    tables_by_kind = {kind: load_feature_tables(STAGE_CSV_NAMES[kind]) for kind in sorted(needed_tables)}
+    tables_by_kind = {kind: load_feature_tables(*STAGE_CSV_NAMES[kind]) for kind in sorted(needed_tables)}
     voxel_tables = tables_by_kind['voxel']
 
-    run_dir = Path(prediction_run_dir(CLASS_LABEL_SOURCE if TARGET == 'class_fractions' else FEATURE_COL,
-                                      MR_NORM_DIR))
+    run_dir = Path(prediction_run_dir(LABEL_SOURCE if TARGET == 'class_fractions' else FEATURE_COL,
+                                      MR_NORM_DIR) + f'_{len(voxel_tables)}blocks')
     # Voxel-table outputs made once per run rather than per stage.
     corr_pca_dir = str(run_dir / 'correlations_pca')
     os.makedirs(corr_pca_dir, exist_ok=True)
@@ -813,10 +866,8 @@ if __name__ == '__main__':
     # (target name, target column, also the output file name prefix)
     if TARGET == 'he_feature':
         targets = [(FEATURE_COL, FEATURE_COL)]
-    elif TARGET == 'class_fractions':
-        targets = [(f'{c} fraction ({CLASS_LABEL_SOURCE})', class_fraction_col(c)) for c in CLASS_NAMES]
     else:
-        raise ValueError(f"Unknown TARGET {TARGET!r}")
+        targets = [(f'{c} fraction ({LABEL_SOURCE})', class_fraction_col(c)) for c in CLASS_NAMES]
 
     for target_name, target_col in targets:
         target_tables = select_target(voxel_tables, target_col)

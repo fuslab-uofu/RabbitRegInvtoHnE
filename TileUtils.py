@@ -6,6 +6,8 @@ import pandas as pd
 import cv2
 from scipy.ndimage import label, binary_opening, binary_closing
 
+from RabbitPathFinder import load_czi_path_overrides
+
 
 def swap_channel_order(img):
     # Zeiss CZIs store brightfield RGB natively as BGR (pixel_type="bgr24"); aicspylibczi
@@ -174,7 +176,22 @@ def get_bf_slice_index(bf_cropped_dir, img_number):
     return all_files.index(match)
 
 
-def CSV_CZI_lookup(rab_ID, block, file_numb, ceph_base='/System/Volumes/Data/ceph/hifu'):
+def hne_czi_dir(rab_ID, block, ceph_base='/System/Volumes/Data/ceph/hifu'):
+    # Raw CZI folder for one rabbit block. Folder name casing isn't consistent across rabbits
+    # (e.g. _HnE_5x vs _HnE_5X, block04 vs Block04), so both levels are matched ignoring case.
+    rabbit_dir = os.path.join(ceph_base, 'animal_data/IACUC1800', rab_ID)
+    hne_dirs = [d for d in os.listdir(rabbit_dir) if d.lower().startswith(f"{rab_ID}_hne_".lower())]
+    if not hne_dirs:
+        raise FileNotFoundError(f"No HnE directory found for {rab_ID} in {rabbit_dir}")
+    hne_dir = os.path.join(rabbit_dir, hne_dirs[0])
+    block_dirs = [d for d in os.listdir(hne_dir) if d.lower() == block.lower()]
+    if not block_dirs:
+        raise FileNotFoundError(f"No {block} folder found in {hne_dir}")
+    return os.path.join(hne_dir, block_dirs[0])
+
+
+def CSV_HnE_label_lookup(rab_ID, block, file_numb, ceph_base='/System/Volumes/Data/ceph/hifu'):
+    # H&E slide label (e.g. '4a') the BlockFace CSV records for BlockFace image number file_numb
     BaseCephPath = os.path.join(ceph_base, 'animal_data/IACUC1800/')
     block_no = block.lower()
     # Path to CSV-
@@ -188,12 +205,18 @@ def CSV_CZI_lookup(rab_ID, block, file_numb, ceph_base='/System/Volumes/Data/cep
     # Load in the csv file to get the proper term to rename czi files-
     df = pd.read_csv(csv_filepath, header=None)
     row = df[df.iloc[:, 0].str.contains(file_numb)]
-    czi_name = row.iloc[0, 2].split(';')[0]
-    # Path to CZI directory — glob to handle case variants (e.g. _HnE_5x vs _HnE_5X)
-    hne_candidates = glob.glob(os.path.join(BaseCephPath, rab_ID, rab_ID + "_HnE_*"))
-    if not hne_candidates:
-        raise FileNotFoundError(f"No HnE directory found for {rab_ID} in {BaseCephPath}")
-    czi_dirpath = os.path.join(hne_candidates[0], block_no)
+    return row.iloc[0, 2].split(';')[0]
+
+
+def CSV_CZI_lookup(rab_ID, block, file_numb, ceph_base='/System/Volumes/Data/ceph/hifu'):
+    czi_name = CSV_HnE_label_lookup(rab_ID, block, file_numb, ceph_base=ceph_base)
+    # Slides pinned in CZIPathOverrides.csv win over the folder scan below, which takes the
+    # first filename match and so can't choose between competing copies of one label
+    block_num = int(re.findall(r'\d+', block)[0])
+    pinned_path = load_czi_path_overrides().get((rab_ID, block_num, czi_name))
+    if pinned_path:
+        return pinned_path
+    czi_dirpath = hne_czi_dir(rab_ID, block, ceph_base=ceph_base)
     czi_file = next(f for f in os.listdir(czi_dirpath) if re.search(r'(?<!\d)' + re.escape(czi_name), f))
     czi_path = os.path.join(czi_dirpath, czi_file)
     return czi_path

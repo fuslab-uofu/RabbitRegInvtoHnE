@@ -7,11 +7,14 @@ import pandas as pd
 import math
 import ast
 
-from TileUtils import CziScene
+from TileUtils import CziScene, hne_czi_dir
+from RabbitPathFinder import load_czi_path_overrides
 
 #Now to add pointing so we can go from rabbit number and block to all of this-
-rab_ID='R23-295'
-block_no='block07'
+rab_ID='R24-082'
+block_no='block04'
+# H&E labels (e.g. ["4a", "5a"]) to restrict the run to - None converts every slide in the block
+ONLY_LABELS = ["4a", "5a"]
 
 # #Path to Savepoint-
 BaseSavePath="//System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData"
@@ -43,9 +46,9 @@ for i in range(csv_array.shape[0]):
 match_array = np.array(match_vals)
 
 #Path to CZI directory-
-czi_dirpath=os.path.join(BaseCephPath, rab_ID, rab_ID + "_HnE_5x", block_no)
+czi_dirpath=hne_czi_dir(rab_ID, block_no)
+czi_path_overrides = load_czi_path_overrides()
 for file in os.listdir(czi_dirpath):
-    print(file)
     #Can edit for funky naming stuff that may go on-
     if "_" in file:
         full_path = os.path.join(czi_dirpath, file)
@@ -66,6 +69,14 @@ for file in os.listdir(czi_dirpath):
                 print(f"No CSV match found for '{file}' (tried '{first_try}' and '{second_try}'). "
                       f"Assuming clerical error, skipping.")
                 continue
+        if ONLY_LABELS is not None and HnE_Label not in ONLY_LABELS:
+            continue
+        # Compared by filename, not full path, since the pinned path's mount prefix can
+        # differ from czi_dirpath's
+        pinned_path = czi_path_overrides.get((rab_ID, int(block_num_str), HnE_Label))
+        if pinned_path and os.path.basename(pinned_path) != file:
+            print(f"Skipping '{file}': label '{HnE_Label}' is pinned to {pinned_path} in CZIPathOverrides.csv")
+            continue
         print(f"Matched '{file}' -> label '{HnE_Label}', image_tag '{image_tag}'")
 
         czi_img = CziScene(full_path).read_downsampled(1/20)

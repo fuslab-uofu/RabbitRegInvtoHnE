@@ -12,10 +12,10 @@ import matplotlib.pyplot as plt
 import glob
 
 #Set which Rabbit and Block we want, RabbitData is where it all lives, folder structure matters here->
-#RabbitFolder='/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData'
 RabbitFolder='/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData'
-RabbitID="R24-240"
-Block = 1
+#RabbitFolder='/Users/jbonaventura/Downloads/RabbitHomework/InVtoBF/RabbitData'
+RabbitID="R24-082"
+Block = 6
 
 #If we're working from a directory->
 RegDir = os.path.join(RabbitFolder, RabbitID, 'InVivo_MR', 'InVMRDataSets', 'Day3End_Registered')

@@ -59,6 +59,24 @@ def load_ready_rabbit_blocks(csv_path=None):
                 for row in csv.DictReader(f)]
 
 
+def load_czi_path_overrides(csv_path=None):
+    """{(rabbit ID e.g. 'R24-082', block number, H&E label e.g. '4a'): CZI path} from
+    CZIPathOverrides.csv (default: the one in RabbitRegistrationProj), the slides whose raw H&E
+    folder holds competing copies of one label, each pinned to the CZI to actually use. czi_path
+    is stored relative to the ceph hifu mount so the same CSV works on every machine."""
+    if csv_path is None:
+        csv_path = os.path.join(rabbit_reg_proj_dir(), 'CZIPathOverrides.csv')
+    overrides = {}
+    with open(csv_path, newline='') as f:
+        for row in csv.DictReader(f):
+            key = (row['rabbit'].strip(), int(row['block']), row['hne_label'].strip())
+            czi_path = os.path.join(ceph_hifu_base(), row['czi_path'].strip())
+            if not os.path.isfile(czi_path):
+                raise FileNotFoundError(f"{csv_path} pins {key} to {czi_path}, which doesn't exist")
+            overrides[key] = czi_path
+    return overrides
+
+
 def block_label(rabbit_id, block_num):
     """'R23-055 Block05': names one analysed rabbit block in printouts and plot titles."""
     return f'R{rabbit_id} Block{block_num:02d}'

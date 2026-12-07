@@ -542,10 +542,11 @@ class TillingGUI(QMainWindow):
         ax.axis('off')
         self.canvas.draw()
 
+#RabbitFolder='/Users/jbonaventura/Downloads/RabbitHomework/InVtoBF/RabbitData'
 RabbitFolder='/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData'
 
-RabbitID="R24-240"
-Block = 1
+RabbitID="R24-082"
+Block = 6
 
 if __name__ == '__main__':
     blockId = "Block" + f"{Block:02d}"
