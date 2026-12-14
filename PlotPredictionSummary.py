@@ -15,7 +15,8 @@ from RabbitPathFinder import prediction_run_dir
 
 CV_TITLES = {'loro': 'LORO: held-out rabbit, trained on the other rabbits',
              'lobo': 'LOBO: held-out block, trained on the same rabbit\'s other blocks'}
-MODEL_LABELS = {'rf': 'Random forest', 'xgboost': 'XGBoost', 'linear': 'Linear'}
+MODEL_LABELS = {'rf': 'Random forest', 'xgboost': 'XGBoost', 'linear': 'Linear', 'logistic': 'Logistic regression',
+                'majority': 'Majority class'}
 METRIC_LABELS = {'r2': 'R²', 'rmse': 'RMSE', 'mae': 'MAE', 'pearson_r': 'Pearson r', 'spearman_rho': 'Spearman ρ'}
 # Stage families in plot order: (family label, stage-name pattern, tick label from the match).
 STAGE_FAMILIES = [
@@ -76,12 +77,13 @@ def stage_order(stages):
     return ordered
 
 
-def fold_spread(model_rows, metric, spread):
-    """Per (cv, stage, class): the marker value and its whisker ends ('lo', 'hi') from the
+def fold_spread(model_rows, metric, spread, series_col='class'):
+    """Per (cv, stage, series): the marker value and its whisker ends ('lo', 'hi') from the
     held-out-fold scores. 'iqr' = fold median with the folds' 25th-75th percentiles, plus the
     pooled score in a 'pooled' column (it need not sit inside the whisker: pooling weights folds
-    by size and credits between-rabbit level differences); 'sd' = fold mean ± SD."""
-    keys = ['cv', 'stage', 'class']
+    by size and credits between-rabbit level differences); 'sd' = fold mean ± SD. Folds whose
+    score is NaN (e.g. a rabbit with only one class) are left out of the median and IQR."""
+    keys = ['cv', 'stage', series_col]
     folds = model_rows[model_rows['held_out'] != 'pooled'].groupby(keys)[metric]
     if spread == 'iqr':
         pooled = model_rows[model_rows['held_out'] == 'pooled'].set_index(keys)[metric]
@@ -95,15 +97,17 @@ def fold_spread(model_rows, metric, spread):
     return summary.reset_index()
 
 
-def plot_technique_summary(summary, metric, model, held_out, spread_label=None):
+def plot_technique_summary(summary, metric, model, held_out, spread_label=None, series_col='class',
+                           styles=CLASS_STYLES, labels=CLASS_LABELS, metric_labels=METRIC_LABELS, chance=None):
     """One panel per CV mode: x = technique (grouped by stage family), y = metric, a dodged
-    marker per class, with a whisker from 'lo' to 'hi' and a hollow marker at 'pooled' when
-    summary has them. R² below
+    marker per series (summary's series_col: H&E class by default; styles/labels give each
+    series' (colour, marker) and legend name), with a whisker from 'lo' to 'hi' and a hollow
+    marker at 'pooled' when summary has them, and a dashed line at chance if given. R² below
     R2_AXIS_FLOOR is drawn at the floor as ▼ so one bad technique can't flatten the rest."""
     order = stage_order(summary['stage'].unique())
     x_of = {s: i for i, (s, _, _) in enumerate(order)}
     cvs = [cv for cv in CV_TITLES if cv in summary['cv'].unique()]
-    classes = [c for c in CLASS_STYLES if c in summary['class'].unique()]
+    classes = [c for c in styles if c in summary[series_col].unique()]
 
     fig, axes = plt.subplots(len(cvs), 1, figsize=(max(8, 0.75 * len(order) + 2), 3.6 * len(cvs) + 0.8),
                              sharex=True, sharey=True, squeeze=False, layout='constrained')
@@ -115,9 +119,11 @@ def plot_technique_summary(summary, metric, model, held_out, spread_label=None):
             if k % 2:
                 ax.axvspan(min(xs) - 0.5, max(xs) + 0.5, color='#f0efec', zorder=0, linewidth=0)
         ax.axhline(0, color='#52514e', linewidth=0.8, zorder=1)
+        if chance is not None:
+            ax.axhline(chance, color='#52514e', linewidth=0.8, linestyle='--', zorder=1)
         for j, cls in enumerate(classes):
-            color, marker = CLASS_STYLES[cls]
-            rows = summary[(summary['cv'] == cv) & (summary['class'] == cls)]
+            color, marker = styles[cls]
+            rows = summary[(summary['cv'] == cv) & (summary[series_col] == cls)]
             x = np.array([x_of[s] for s in rows['stage']]) + (j - (len(classes) - 1) / 2) * 0.22
             floor = R2_AXIS_FLOOR if metric == 'r2' else -np.inf
             if 'lo' in rows:
@@ -128,7 +134,7 @@ def plot_technique_summary(summary, metric, model, held_out, spread_label=None):
             values = rows[metric].to_numpy()
             below = values < floor
             ax.scatter(x[~below], values[~below], color=color, marker=marker, s=64, edgecolor='white',
-                       linewidth=1.2, zorder=3, label=CLASS_LABELS[cls])
+                       linewidth=1.2, zorder=3, label=labels[cls])
             ax.scatter(x[below], np.full(below.sum(), floor), color=color, marker='v', s=64,
                        edgecolor='white', linewidth=1.2, zorder=3)
             if 'pooled' in rows:
@@ -140,7 +146,7 @@ def plot_technique_summary(summary, metric, model, held_out, spread_label=None):
                 ax.scatter(x[pooled_below], np.full(pooled_below.sum(), floor), marker='v', s=110,
                            facecolor='none', edgecolor=color, linewidth=1.2, zorder=4)
         ax.set_title(CV_TITLES[cv], loc='left', fontsize=11)
-        ax.set_ylabel(f'{held_out.capitalize()} {METRIC_LABELS.get(metric, metric)}')
+        ax.set_ylabel(f'{held_out.capitalize()} {metric_labels.get(metric, metric)}')
         ax.grid(axis='y', color='#e4e3df', linewidth=0.8, zorder=0)
         ax.spines[['top', 'right']].set_visible(False)
         ax.tick_params(length=0)
@@ -161,7 +167,7 @@ def plot_technique_summary(summary, metric, model, held_out, spread_label=None):
                     Line2D([], [], linestyle='none', marker='o', markersize=9, markerfacecolor='none',
                            markeredgecolor='#52514e', label='Pooled')]
     axes[0, 0].legend(handles=handles, loc='upper left', bbox_to_anchor=(1.01, 1), frameon=False)
-    title = f'{MODEL_LABELS.get(model, model)} {held_out} {METRIC_LABELS.get(metric, metric)} across MR → H&E techniques'
+    title = f'{MODEL_LABELS.get(model, model)} {held_out} {metric_labels.get(metric, metric)} across MR → H&E techniques'
     if spread_label:
         title += f'\n{spread_label}' + ('; ▼ = below the axis floor' if metric == 'r2' else '')
     fig.suptitle(title, x=0.01, ha='left', fontsize=13)
@@ -170,10 +176,10 @@ def plot_technique_summary(summary, metric, model, held_out, spread_label=None):
 
 if __name__ == '__main__':
     # The run folder's H&E target source, one of: 'R3_softmax', 'R4_softmax', 'R4_4class_softmax'.
-    LABEL_SOURCE = 'R4_softmax'
+    LABEL_SOURCE = 'R3_softmax'
     MR_NORM_DIR = 'Normalized_method2'  # and its MR normalization
     # Blocks the run loaded (its folder's _<N>blocks suffix); None = the untagged November folder.
-    N_BLOCKS = 16
+    N_BLOCKS = None
     MODEL = 'xgboost'  # 'rf', 'xgboost' or 'linear'
     METRICS = ['r2', 'spearman_rho']  # any metrics.csv columns: r2, rmse, mae, pearson_r, spearman_rho; one figure each
     # Whiskers from the per-fold scores (one per held-out rabbit or block):
@@ -182,6 +188,9 @@ if __name__ == '__main__':
     #   'sd'  = fold mean ± SD (one outlying fold, e.g. R24-104's R², drags both);
     #   None  = pooled score alone.
     SPREAD = 'iqr'
+    # CV modes to plot, one panel each: 'loro' and/or 'lobo'. Figure names end in _<mode> when
+    # only one is plotted, so they don't replace the two-panel figures.
+    CV_MODES = ['loro']
     SHOW_FIGURE = False
 
     run_dir = prediction_run_dir(LABEL_SOURCE, MR_NORM_DIR) + (f'_{N_BLOCKS}blocks' if N_BLOCKS else '')
@@ -192,14 +201,17 @@ if __name__ == '__main__':
     skipped = metrics['stage'].str.match(SKIPPED_STAGES)
     if skipped.any():
         print(f"Skipping dropped stage(s): {sorted(metrics.loc[skipped, 'stage'].unique())}")
-    model_rows = metrics[(metrics['model'] == MODEL) & ~skipped]
+    model_rows = metrics[(metrics['model'] == MODEL) & ~skipped & metrics['cv'].isin(CV_MODES)]
+    if model_rows.empty:
+        raise ValueError(f"No {MODEL} rows for CV mode(s) {CV_MODES} in {run_dir}")
     for metric in METRICS:
         if SPREAD is None:
             summary = model_rows[model_rows['held_out'] == 'pooled'][['cv', 'stage', 'class', metric]]
         else:
             summary = fold_spread(model_rows, metric, SPREAD)
         held_out = {'sd': 'fold-mean', 'iqr': 'fold-median', None: 'pooled'}[SPREAD]
-        name = f'{MODEL}_{held_out}_{metric}' + (f'_{SPREAD}' if SPREAD else '')
+        name = (f'{MODEL}_{held_out}_{metric}' + (f'_{SPREAD}' if SPREAD else '')
+                + (f'_{CV_MODES[0]}' if len(CV_MODES) == 1 else ''))
         table = summary.pivot_table(index='stage', columns=['cv', 'class'],
                                     values=[c for c in (metric, 'lo', 'hi', 'pooled') if c in summary])
         table = table.reindex([s for s, _, _ in stage_order(summary['stage'].unique())])

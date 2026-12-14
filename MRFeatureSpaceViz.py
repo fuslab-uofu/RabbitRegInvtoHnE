@@ -22,6 +22,9 @@ from RabbitPathFinder import (block_label, class_fraction_col, day3end_mr_dir, h
 
 # Highlighted rabbit vs everything else in the per-rabbit panels (dataviz slot 1 over a recessive grey).
 HIGHLIGHT_COLOR, BACKGROUND_COLOR = '#2a78d6', '#d9d8d4'
+# Class colours for the point clouds: the summary plots' colours, except tumor in near-black, since
+# their yellow is hard to see as small scatter points.
+POINT_STYLES = {**CLASS_STYLES, 'tumor': ('#1a1a1a', CLASS_STYLES['tumor'][1])}
 
 
 def feature_table_name(feature_set, tile_size, patch_stride):
@@ -166,7 +169,7 @@ def plot_by_rabbit(xy, meta, axis_labels, title):
 
 def class_colormap(cls):
     """Single-hue sequential ramp for one class's fraction: recessive light grey -> class colour."""
-    return LinearSegmentedColormap.from_list(cls, ['#ecebe8', CLASS_STYLES[cls][0]])
+    return LinearSegmentedColormap.from_list(cls, ['#ecebe8', POINT_STYLES[cls][0]])
 
 
 def plot_by_class(xy, meta, classes, axis_labels, title, seed):
@@ -178,7 +181,7 @@ def plot_by_class(xy, meta, classes, axis_labels, title, seed):
     ax = axes[0, 0]
     for cls in classes:
         rows = order[(meta['dominant_class'].to_numpy()[order] == cls)]
-        _scatter(ax, xy, rows, color=CLASS_STYLES[cls][0], alpha=0.6,
+        _scatter(ax, xy, rows, color=POINT_STYLES[cls][0], alpha=0.6,
                  label=f"{CLASS_LABELS.get(cls, cls)} ({len(rows):,})")
     ax.set_title('Dominant class', fontsize=9, loc='left')
     ax.legend(fontsize=7, markerscale=4, frameon=False, loc='best')
@@ -214,14 +217,14 @@ if __name__ == '__main__':
     #   'stage0'  = raw MR per voxel (5 contrasts; PCA is the useful view, UMAP adds little);
     #   'stage1b' = tile-mean MR + radiomics per TILE1B_SIZE tile;
     #   'stage2'  = RadioDino patch embeddings (also coloured by patch position in the 224 tile).
-    FEATURE_SET = 'stage2'
+    FEATURE_SET = 'stage0'
     TILE1B_SIZE = 7  # stage1b only: one of ExtractMRFeatures.py's TILE1B_SIZES (3, 7, 11, 16)
     PATCH_STRIDE = 4  # stage2 only: must match ExtractMRFeatures.py's PATCH_STRIDE
     # Stage 2 patch coverage filters, as in PatchEmbeddingPredAndAnalysis.py.
     STAGE2_MIN_HE_COVERAGE = 0.5
     STAGE2_MIN_MR_COVERAGE = 0.5
     # H&E labels the points are coloured by, one of: 'R3_softmax', 'R4_softmax', 'R4_4class_softmax'.
-    LABEL_SOURCE = 'R4_softmax'
+    LABEL_SOURCE = 'R4_4class_softmax'
     MR_NORM_DIR = 'Normalized_method2'  # must match ExtractMRFeatures.py's MR_NORM_DIR
     # 'pooled' = z-score each feature over all rabbits together; 'per_rabbit' = by each rabbit's
     # own mean/SD. Compare the two: if rabbit groupings vanish with 'per_rabbit' while class
