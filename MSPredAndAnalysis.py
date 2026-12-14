@@ -112,6 +112,21 @@ def target_class_names(base_dir, rabbit_blocks, targets_csv_name):
     return list(distinct.pop())
 
 
+def load_feature_tables(rabbit_blocks, base_dir, csv_name, targets_csv_name, target_cols):
+    """Every block's table from csv_name (+ targets_csv_name, see load_rabbit_table), restricted
+    to the predictors all blocks share. Blocks without the CSVs are skipped."""
+    loaded = []
+    for rabbit_id, block_num in rabbit_blocks:
+        t = load_rabbit_table(rabbit_id, block_num, base_dir, csv_name, target_cols,
+                              targets_csv_name=targets_csv_name)
+        if t is not None:
+            loaded.append(t)
+    print(f"--- {len(loaded)} block(s) loaded from {csv_name}: "
+          f"{', '.join(table_label(t) for t in loaded)} ---")
+    print(f"--- Predictor standardization ({csv_name}) ---")
+    return restrict_tables_to_common_predictors(loaded, predictor_standardization(loaded))
+
+
 def select_target(tables, target_col):
     """tables with target_col (one of the columns load_rabbit_table loaded) as the target."""
     return [t._replace(target=t.targets[target_col]) for t in tables]
@@ -791,25 +806,12 @@ if __name__ == '__main__':
     # plus correlations_pca/. Rerunning a stage with the same CV_MODE and blocks replaces its outputs.
     SHOW_FIGURES = False  # False = save figures only, so the run never pauses on plot windows
 
-    def load_feature_tables(csv_name, targets_csv_name):
-        """Every ready block's table from csv_name (+ targets_csv_name), restricted to the
-        predictors all blocks share."""
-        loaded = []
-        for rabbit_id, block_num in RABBIT_BLOCKS:
-            t = load_rabbit_table(rabbit_id, block_num, BASE_DIR, csv_name, TARGET_COLS,
-                                  targets_csv_name=targets_csv_name)
-            if t is not None:
-                loaded.append(t)
-        print(f"--- {len(loaded)} block(s) loaded from {csv_name}: "
-              f"{', '.join(table_label(t) for t in loaded)} ---")
-        print(f"--- Predictor standardization ({csv_name}) ---")
-        return restrict_tables_to_common_predictors(loaded, predictor_standardization(loaded))
-
     if 'stage2' in STAGES:
         raise ValueError("Stage 2 runs in PatchEmbeddingPredAndAnalysis.py; remove it from STAGES here")
     # Only the tables some stage (or the voxel correlations) needs are loaded.
     needed_tables = {STAGE_TABLES[s] for s in STAGES} | {'voxel'}
-    tables_by_kind = {kind: load_feature_tables(*STAGE_CSV_NAMES[kind]) for kind in sorted(needed_tables)}
+    tables_by_kind = {kind: load_feature_tables(RABBIT_BLOCKS, BASE_DIR, *STAGE_CSV_NAMES[kind], TARGET_COLS)
+                      for kind in sorted(needed_tables)}
     voxel_tables = tables_by_kind['voxel']
 
     run_dir = Path(prediction_run_dir(LABEL_SOURCE if TARGET == 'class_fractions' else FEATURE_COL,

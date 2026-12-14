@@ -170,10 +170,10 @@ def plot_technique_summary(summary, metric, model, held_out, spread_label=None):
 
 if __name__ == '__main__':
     # The run folder's H&E target source, one of: 'R3_softmax', 'R4_softmax', 'R4_4class_softmax'.
-    LABEL_SOURCE = 'R3_softmax'
+    LABEL_SOURCE = 'R4_softmax'
     MR_NORM_DIR = 'Normalized_method2'  # and its MR normalization
     # Blocks the run loaded (its folder's _<N>blocks suffix); None = the untagged November folder.
-    N_BLOCKS = None
+    N_BLOCKS = 16
     MODEL = 'xgboost'  # 'rf', 'xgboost' or 'linear'
     METRICS = ['r2', 'spearman_rho']  # any metrics.csv columns: r2, rmse, mae, pearson_r, spearman_rho; one figure each
     # Whiskers from the per-fold scores (one per held-out rabbit or block):

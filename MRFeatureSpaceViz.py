@@ -221,7 +221,7 @@ if __name__ == '__main__':
     STAGE2_MIN_HE_COVERAGE = 0.5
     STAGE2_MIN_MR_COVERAGE = 0.5
     # H&E labels the points are coloured by, one of: 'R3_softmax', 'R4_softmax', 'R4_4class_softmax'.
-    LABEL_SOURCE = 'R4_4class_softmax'
+    LABEL_SOURCE = 'R4_softmax'
     MR_NORM_DIR = 'Normalized_method2'  # must match ExtractMRFeatures.py's MR_NORM_DIR
     # 'pooled' = z-score each feature over all rabbits together; 'per_rabbit' = by each rabbit's
     # own mean/SD. Compare the two: if rabbit groupings vanish with 'per_rabbit' while class
