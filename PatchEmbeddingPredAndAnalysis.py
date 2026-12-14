@@ -20,9 +20,9 @@ from MSPredAndAnalysis import (CV_HOLDOUT_UNITS, classify_predictor_stage, cv_ta
                                patch_centre_footprint, plot_metric_comparison, predictor_standardization,
                                print_correlation_tables, restrict_tables_to_common_predictors, results_to_frame,
                                run_model_comparison, save_block_volumes, save_figure, select_stage_predictors,
-                               select_target, table_label, valid_row_mask)
-from RabbitPathFinder import (class_fraction_col, load_ready_rabbit_blocks, mr_norm_csv_suffix,
-                              prediction_run_dir, rabbit_data_dir)
+                               select_target, table_label, target_class_names, valid_row_mask)
+from RabbitPathFinder import (class_fraction_col, he_targets_csv_name, load_ready_rabbit_blocks,
+                              mr_features_csv_name, prediction_run_dir, rabbit_data_dir)
 
 
 def embedding_pca_model(model_type, predictor_names, n_components):
@@ -155,18 +155,22 @@ def intensity_medians(tables):
 if __name__ == '__main__':
     BASE_DIR = rabbit_data_dir()  # this machine's ceph mount (Mac or mara)
     RABBIT_BLOCKS = load_ready_rabbit_blocks()
-    # Targets: each class's mean fraction over the patch (one CV run per class). Must match
-    # ExtractMRFeatures.py's LABEL_SOURCE, MR_NORM_DIR and PATCH_STRIDE.
+    # Targets: each class's mean fraction over the patch (one CV run per class). CLASS_LABEL_SOURCE
+    # is one of ExtractMRFeatures.py's LABEL_SOURCES ('R3_softmax', 'R4_softmax', 'R4_4class_softmax');
+    # the classes modelled are the ones in its H&E target CSVs. MR_NORM_DIR and PATCH_STRIDE must
+    # match ExtractMRFeatures.py's (CSV names carry them).
     CLASS_LABEL_SOURCE = 'R3_softmax'
-    CLASS_NAMES = ['muscle', 'immune_cells', 'necrotic_tissue']
     MR_NORM_DIR = 'Normalized_method2'
     PATCH_STRIDE = 4
     PATCH_SIZE = 16  # RadioDino's patch size (ExtractMRFeatures.py's PATCH_SIZE)
     # True = every stride-shifted patch grid (overlapping patches); False = one non-overlapping grid
     # per block (its most-populated one), to see what staggering adds. Outputs go to stage2_unstaggered_<cv>/.
     STAGGERED = True
-    PATCH_CSV_NAME = (f'patch_embeddings_by_id_stride{PATCH_STRIDE}'
-                      f'{mr_norm_csv_suffix(MR_NORM_DIR)}_{CLASS_LABEL_SOURCE}.csv')
+    PATCH_TABLE = f'patch_stride{PATCH_STRIDE}'
+    PATCH_CSV_NAME = mr_features_csv_name(PATCH_TABLE, MR_NORM_DIR)
+    PATCH_TARGETS_CSV_NAME = he_targets_csv_name(PATCH_TABLE, MR_NORM_DIR, CLASS_LABEL_SOURCE)
+    CLASS_NAMES = target_class_names(BASE_DIR, RABBIT_BLOCKS, PATCH_TARGETS_CSV_NAME)
+    print(f"{CLASS_LABEL_SOURCE} classes: {CLASS_NAMES}")
     # A patch needs at least this fraction of its pixels covered by H&E, and by every MR contrast.
     MIN_HE_COVERAGE = 0.5
     MIN_MR_COVERAGE = 0.5
@@ -181,17 +185,20 @@ if __name__ == '__main__':
     RUN_RABBIT_ID = True
     RUN_MODELS = True
     SHOW_CORR_PLOTS = False  # heatmap of patch-mean intensity vs each class fraction
-    # Outputs go to RadPathPredictions/<CLASS_LABEL_SOURCE>_<MR_NORM_DIR>/stage2[_unstaggered]_<CV_MODE>/ on ceph,
-    # next to MSPredAndAnalysis.py's stage folders for the same labels and MR normalization.
-    # Rerunning with the same CV_MODE replaces them.
+    # Outputs go to RadPathPredictions/<CLASS_LABEL_SOURCE>_<MR_NORM_DIR>_<N>blocks/stage2[_unstaggered]_<CV_MODE>/
+    # on ceph (N = blocks loaded), next to MSPredAndAnalysis.py's stage folders for the same labels,
+    # MR normalization and blocks. Rerunning with the same CV_MODE replaces them.
 
     target_cols = [class_fraction_col(c) for c in CLASS_NAMES]
     tables = []
     for rabbit_id, block_num in RABBIT_BLOCKS:
         t = load_rabbit_table(rabbit_id, block_num, BASE_DIR, PATCH_CSV_NAME, target_cols,
-                              min_he_coverage=MIN_HE_COVERAGE, min_mr_coverage=MIN_MR_COVERAGE)
+                              min_he_coverage=MIN_HE_COVERAGE, min_mr_coverage=MIN_MR_COVERAGE,
+                              targets_csv_name=PATCH_TARGETS_CSV_NAME)
         if t is not None:
             tables.append(t)
+    print(f"--- {len(tables)} block(s) loaded from {PATCH_CSV_NAME}: "
+          f"{', '.join(table_label(t) for t in tables)} ---")
     if not STAGGERED:
         n_staggered = {table_label(t): len(t.target) for t in tables}
         tables = [single_patch_grid(t, PATCH_SIZE) for t in tables]
@@ -218,7 +225,8 @@ if __name__ == '__main__':
     # One CV metrics CSV for Stage 2 (all PCA sizes and targets, see its 'stage' and 'target'
     # columns), as in MSPredAndAnalysis.py's stage folders, plus one held-out patch predictions
     # CSV per target and one metric figure per target and PCA size.
-    stage_dir = Path(prediction_run_dir(CLASS_LABEL_SOURCE, MR_NORM_DIR)) / f'{stage_prefix}_{CV_MODE}'
+    stage_dir = (Path(prediction_run_dir(CLASS_LABEL_SOURCE, MR_NORM_DIR) + f'_{len(tables)}blocks')
+                 / f'{stage_prefix}_{CV_MODE}')
     pred_dir, fig_dir = stage_dir / 'predictions', stage_dir / 'figures'
     os.makedirs(pred_dir, exist_ok=True)
     os.makedirs(fig_dir, exist_ok=True)

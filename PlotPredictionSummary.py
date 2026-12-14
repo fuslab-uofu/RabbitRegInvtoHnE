@@ -6,9 +6,11 @@ import os
 import re
 
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
 
+from MSPredAndAnalysis import R2_AXIS_FLOOR
 from RabbitPathFinder import prediction_run_dir
 
 CV_TITLES = {'loro': 'LORO: held-out rabbit, trained on the other rabbits',
@@ -18,8 +20,6 @@ METRIC_LABELS = {'r2': 'R²', 'rmse': 'RMSE', 'mae': 'MAE', 'pearson_r': 'Pearso
 # Stage families in plot order: (family label, stage-name pattern, tick label from the match).
 STAGE_FAMILIES = [
     ('Stage 0', r'stage0$', lambda m: 'raw MR'),
-    ('Stage 1a', r'stage1a$', lambda m: 'all features'),
-    ('Stage 1a', r'stage1a_(2d|3d)_r(\d+)$', lambda m: f'{m[1].upper()} r{m[2]} only'),
     # Mean-alone baseline and radiomics in one pattern so each tile size's pair sits together.
     ('Stage 1b', r'stage1b_(?:(mean)_)?tile(\d+)$', lambda m: f'tile {m[2]} mean MR' if m[1] else f'tile {m[2]}'),
     ('Stage 2', r'stage2_patchmean$', lambda m: 'patch mean MR'),
@@ -27,10 +27,17 @@ STAGE_FAMILIES = [
     ('Stage 2 one grid', r'stage2_unstaggered_patchmean$', lambda m: 'patch mean MR'),
     ('Stage 2 one grid', r'stage2_unstaggered_pca(\d+)$', lambda m: f'{m[1]} PCs'),
 ]
-# Validated categorical slots 1-3 (dataviz reference palette, all-pairs CVD-safe), plus a
-# marker per class so class never depends on colour alone.
-CLASS_STYLES = {'muscle': ('#2a78d6', 'o'), 'necrotic_tissue': ('#eb6834', 's'), 'immune_cells': ('#1baf7a', '^')}
-CLASS_LABELS = {'muscle': 'Muscle', 'necrotic_tissue': 'Necrosis', 'immune_cells': 'Immune cells'}
+# Stages dropped from the analysis (Stage 1a performed poorly): skipped if a run folder has them.
+SKIPPED_STAGES = r'stage1a'
+# Validated categorical slots 1-3 (dataviz reference palette, all-pairs CVD-safe) plus slot 4 for
+# tumor (R4 4-class only; CVD-safe vs the other three, but sits on the normal-vision floor next to
+# necrosis orange), and a marker per class so class never depends on colour alone.
+CLASS_STYLES = {'muscle': ('#2a78d6', 'o'), 'necrotic_tissue': ('#eb6834', 's'), 'immune_cells': ('#1baf7a', '^'),
+                'tumor': ('#f2a600', 'D')}
+CLASS_LABELS = {'muscle': 'Muscle', 'necrotic_tissue': 'Necrosis', 'immune_cells': 'Immune cells', 'tumor': 'Tumor'}
+SPREAD_LABELS = {'iqr': 'filled: median of held-out folds, whiskers: their middle 50% (IQR), '
+                        'hollow: pooled (all held-out folds scored together)',
+                 'sd': 'fold mean ± SD'}
 
 
 def load_metrics(run_dir):
@@ -69,9 +76,30 @@ def stage_order(stages):
     return ordered
 
 
-def plot_technique_summary(summary, metric, model, held_out):
+def fold_spread(model_rows, metric, spread):
+    """Per (cv, stage, class): the marker value and its whisker ends ('lo', 'hi') from the
+    held-out-fold scores. 'iqr' = fold median with the folds' 25th-75th percentiles, plus the
+    pooled score in a 'pooled' column (it need not sit inside the whisker: pooling weights folds
+    by size and credits between-rabbit level differences); 'sd' = fold mean ± SD."""
+    keys = ['cv', 'stage', 'class']
+    folds = model_rows[model_rows['held_out'] != 'pooled'].groupby(keys)[metric]
+    if spread == 'iqr':
+        pooled = model_rows[model_rows['held_out'] == 'pooled'].set_index(keys)[metric]
+        summary = pd.DataFrame({metric: folds.median(), 'lo': folds.quantile(0.25), 'hi': folds.quantile(0.75),
+                                'pooled': pooled})
+    elif spread == 'sd':
+        mean, sd = folds.mean(), folds.std()
+        summary = pd.DataFrame({metric: mean, 'lo': mean - sd, 'hi': mean + sd})
+    else:
+        raise ValueError(f"Unknown spread {spread!r}, expected 'iqr', 'sd' or None")
+    return summary.reset_index()
+
+
+def plot_technique_summary(summary, metric, model, held_out, spread_label=None):
     """One panel per CV mode: x = technique (grouped by stage family), y = metric, a dodged
-    marker per class, with ± SD error bars when summary has an 'sd' column."""
+    marker per class, with a whisker from 'lo' to 'hi' and a hollow marker at 'pooled' when
+    summary has them. R² below
+    R2_AXIS_FLOOR is drawn at the floor as ▼ so one bad technique can't flatten the rest."""
     order = stage_order(summary['stage'].unique())
     x_of = {s: i for i, (s, _, _) in enumerate(order)}
     cvs = [cv for cv in CV_TITLES if cv in summary['cv'].unique()]
@@ -91,11 +119,26 @@ def plot_technique_summary(summary, metric, model, held_out):
             color, marker = CLASS_STYLES[cls]
             rows = summary[(summary['cv'] == cv) & (summary['class'] == cls)]
             x = np.array([x_of[s] for s in rows['stage']]) + (j - (len(classes) - 1) / 2) * 0.22
-            if 'sd' in rows:
-                ax.errorbar(x, rows[metric], yerr=rows['sd'], fmt='none', ecolor=color, elinewidth=1,
-                            capsize=2, zorder=2)
-            ax.scatter(x, rows[metric], color=color, marker=marker, s=64, edgecolor='white', linewidth=1.2,
-                       zorder=3, label=CLASS_LABELS[cls])
+            floor = R2_AXIS_FLOOR if metric == 'r2' else -np.inf
+            if 'lo' in rows:
+                ax.vlines(x, rows['lo'].clip(lower=floor), rows['hi'].clip(lower=floor), color=color,
+                          linewidth=1.2, zorder=2)
+                clipped = (rows['lo'] < floor).to_numpy()
+                ax.scatter(x[clipped], np.full(clipped.sum(), floor), color=color, marker='v', s=20, zorder=2)
+            values = rows[metric].to_numpy()
+            below = values < floor
+            ax.scatter(x[~below], values[~below], color=color, marker=marker, s=64, edgecolor='white',
+                       linewidth=1.2, zorder=3, label=CLASS_LABELS[cls])
+            ax.scatter(x[below], np.full(below.sum(), floor), color=color, marker='v', s=64,
+                       edgecolor='white', linewidth=1.2, zorder=3)
+            if 'pooled' in rows:
+                # Larger and unfilled, on top, so it rings the filled marker when the two coincide.
+                pooled = rows['pooled'].to_numpy()
+                pooled_below = pooled < floor
+                ax.scatter(x[~pooled_below], pooled[~pooled_below], marker=marker, s=110, facecolor='none',
+                           edgecolor=color, linewidth=1.2, zorder=4)
+                ax.scatter(x[pooled_below], np.full(pooled_below.sum(), floor), marker='v', s=110,
+                           facecolor='none', edgecolor=color, linewidth=1.2, zorder=4)
         ax.set_title(CV_TITLES[cv], loc='left', fontsize=11)
         ax.set_ylabel(f'{held_out.capitalize()} {METRIC_LABELS.get(metric, metric)}')
         ax.grid(axis='y', color='#e4e3df', linewidth=0.8, zorder=0)
@@ -111,46 +154,60 @@ def plot_technique_summary(summary, metric, model, held_out):
         xs = [x_of[s] for s, f, _ in order if f == family]
         bottom.annotate(family, xy=(np.mean(xs), 0), xycoords=('data', 'axes fraction'), xytext=(0, -62),
                         textcoords='offset points', ha='center', va='top', fontsize=9, color='#52514e')
-    axes[0, 0].legend(loc='upper left', bbox_to_anchor=(1.01, 1), frameon=False)
-    fig.suptitle(f'{MODEL_LABELS.get(model, model)} {held_out} {METRIC_LABELS.get(metric, metric)} across MR → H&E techniques',
-                 x=0.01, ha='left', fontsize=13)
+    handles, _ = axes[0, 0].get_legend_handles_labels()
+    if 'pooled' in summary:
+        handles += [Line2D([], [], linestyle='none', marker='o', markersize=7, markerfacecolor='#52514e',
+                           markeredgecolor='white', label='Fold median'),
+                    Line2D([], [], linestyle='none', marker='o', markersize=9, markerfacecolor='none',
+                           markeredgecolor='#52514e', label='Pooled')]
+    axes[0, 0].legend(handles=handles, loc='upper left', bbox_to_anchor=(1.01, 1), frameon=False)
+    title = f'{MODEL_LABELS.get(model, model)} {held_out} {METRIC_LABELS.get(metric, metric)} across MR → H&E techniques'
+    if spread_label:
+        title += f'\n{spread_label}' + ('; ▼ = below the axis floor' if metric == 'r2' else '')
+    fig.suptitle(title, x=0.01, ha='left', fontsize=13)
     return fig
 
 
 if __name__ == '__main__':
-    LABEL_SOURCE = 'R3_softmax'  # the run folder's H&E target source
+    # The run folder's H&E target source, one of: 'R3_softmax', 'R4_softmax', 'R4_4class_softmax'.
+    LABEL_SOURCE = 'R3_softmax'
     MR_NORM_DIR = 'Normalized_method2'  # and its MR normalization
+    # Blocks the run loaded (its folder's _<N>blocks suffix); None = the untagged November folder.
+    N_BLOCKS = None
     MODEL = 'xgboost'  # 'rf', 'xgboost' or 'linear'
-    METRIC = 'spearman_rho'  # any metrics.csv column: r2, rmse, mae, pearson_r, spearman_rho
-    HELD_OUT = 'pooled'  # 'pooled' = all held-out voxels/tiles/patches scored together
-    # True plots the mean ± SD of the per-fold scores (one per held-out rabbit or block) instead
-    # of HELD_OUT. Not centred on the pooled score: the fold mean can sit well below it.
-    SHOW_FOLD_SPREAD = False
+    METRICS = ['r2', 'spearman_rho']  # any metrics.csv columns: r2, rmse, mae, pearson_r, spearman_rho; one figure each
+    # Whiskers from the per-fold scores (one per held-out rabbit or block):
+    #   'iqr' = fold median with the folds' 25th-75th percentiles (robust to one bad rabbit), plus
+    #           a hollow marker at the pooled score (all held-out voxels/tiles/patches scored together);
+    #   'sd'  = fold mean ± SD (one outlying fold, e.g. R24-104's R², drags both);
+    #   None  = pooled score alone.
+    SPREAD = 'iqr'
     SHOW_FIGURE = False
 
-    run_dir = prediction_run_dir(LABEL_SOURCE, MR_NORM_DIR)
+    run_dir = prediction_run_dir(LABEL_SOURCE, MR_NORM_DIR) + (f'_{N_BLOCKS}blocks' if N_BLOCKS else '')
     out_dir = os.path.join(run_dir, 'summary_figs')
     os.makedirs(out_dir, exist_ok=True)
 
     metrics = load_metrics(run_dir)
-    model_rows = metrics[metrics['model'] == MODEL]
-    if SHOW_FOLD_SPREAD:
-        folds = model_rows[model_rows['held_out'] != 'pooled']
-        summary = folds.groupby(['cv', 'stage', 'class'])[METRIC].agg(['mean', 'std']).reset_index()
-        summary = summary.rename(columns={'mean': METRIC, 'std': 'sd'})
-        held_out = 'fold-mean'
-    else:
-        summary = model_rows[model_rows['held_out'] == HELD_OUT][['cv', 'stage', 'class', METRIC]]
-        held_out = HELD_OUT
-    name = f'{MODEL}_{held_out}_{METRIC}'
-    table = summary.pivot_table(index='stage', columns=['cv', 'class'],
-                                values=[METRIC, 'sd'] if SHOW_FOLD_SPREAD else METRIC)
-    table = table.reindex([s for s, _, _ in stage_order(summary['stage'].unique())])
-    table.to_csv(os.path.join(out_dir, f'{name}.csv'), float_format='%.3f')
-    print(table.round(3).to_string())
+    skipped = metrics['stage'].str.match(SKIPPED_STAGES)
+    if skipped.any():
+        print(f"Skipping dropped stage(s): {sorted(metrics.loc[skipped, 'stage'].unique())}")
+    model_rows = metrics[(metrics['model'] == MODEL) & ~skipped]
+    for metric in METRICS:
+        if SPREAD is None:
+            summary = model_rows[model_rows['held_out'] == 'pooled'][['cv', 'stage', 'class', metric]]
+        else:
+            summary = fold_spread(model_rows, metric, SPREAD)
+        held_out = {'sd': 'fold-mean', 'iqr': 'fold-median', None: 'pooled'}[SPREAD]
+        name = f'{MODEL}_{held_out}_{metric}' + (f'_{SPREAD}' if SPREAD else '')
+        table = summary.pivot_table(index='stage', columns=['cv', 'class'],
+                                    values=[c for c in (metric, 'lo', 'hi', 'pooled') if c in summary])
+        table = table.reindex([s for s, _, _ in stage_order(summary['stage'].unique())])
+        table.to_csv(os.path.join(out_dir, f'{name}.csv'), float_format='%.3f')
+        print(table.round(3).to_string())
 
-    fig = plot_technique_summary(summary, METRIC, MODEL, held_out)
-    fig_path = os.path.join(out_dir, f'{name}.png')
-    fig.savefig(fig_path, dpi=200, bbox_inches='tight')
-    print(f"Saved {fig_path} and its table {name}.csv")
-    plt.show() if SHOW_FIGURE else plt.close(fig)
+        fig = plot_technique_summary(summary, metric, MODEL, held_out, SPREAD_LABELS.get(SPREAD))
+        fig_path = os.path.join(out_dir, f'{name}.png')
+        fig.savefig(fig_path, dpi=200, bbox_inches='tight')
+        print(f"Saved {fig_path} and its table {name}.csv")
+        plt.show() if SHOW_FIGURE else plt.close(fig)

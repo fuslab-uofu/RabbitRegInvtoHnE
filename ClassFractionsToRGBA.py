@@ -38,7 +38,7 @@ def save_rgba(fraction_paths, out_path):
 
 
 if __name__ == '__main__':
-    LABEL_SOURCE = 'R3_softmax'  # ProjectClassPredictionsToMR.py's LABEL_SOURCE
+    LABEL_SOURCE = 'R4_4class_softmax'  # ProjectClassPredictionsToMR.py's LABEL_SOURCE
     # Class driving each colour channel, in R, G, B order.
     CHANNEL_CLASSES = ['necrotic_tissue', 'immune_cells', 'muscle']
     OUT_DIR = Path(__file__).parent / 'TestData' / f'ClassRGBA_{LABEL_SOURCE}'

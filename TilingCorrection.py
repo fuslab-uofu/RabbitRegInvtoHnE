@@ -28,9 +28,7 @@ Ref_path = os.path.join(CEPH_BASE, "users/jbonaventura/RabbitRegistrationProj/Re
 # same convention TilesToVoxels.py already uses), so un-registered edge slices are
 # skipped automatically without needing to list them separately.
 RABBIT_BLOCKS = [
-    ("R23-292", 4),
-    # ("R24-058", 6),
-    # ("R24-240", 3),
+    ("R24-101", 11),
 ]
 # H&E labels (e.g. ["4a", "5a"]) to restrict the run to, applied to every block above - None
 # runs every registered slide. For redoing a few slides without re-running the whole block.

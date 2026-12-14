@@ -920,11 +920,11 @@ if __name__ == '__main__':
     MIN_TILE1B_MR_FRACTION = 0.75
 
     # Per-run switches. Extraction stages overwrite their CSVs; leave off what you aren't rerunning.
-    RUN_VOXELWISE = True  # Stage 0 + 1a
-    RUN_TILEWISE_AGGREGATE = True  # Stage 1b
+    RUN_VOXELWISE = False  # Stage 0 + 1a
+    RUN_TILEWISE_AGGREGATE = False  # Stage 1b
     # Stage 2. PatchEmbeddingPredAndAnalysis.py still reads the old single-CSV Stage 2 tables and
     # needs updating to the MR feature + H&E target CSVs before it can use this output.
-    RUN_TILEWISE = False
+    RUN_TILEWISE = True
     SHOW_PLOTS = False      # tile/coverage visualization, no saving
     SHOW_PATCH_PREVIEW = False  # patch-level coverage + content preview, no embedding run
     SHOW_GRADIENT_PREVIEW = False  # original vs. gradient_magnitude(), no tiling needed

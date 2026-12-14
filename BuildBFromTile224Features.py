@@ -118,7 +118,7 @@ def load_tile_box_lookup(csv_path, value_col):
     col = np.floor(df['x0'].to_numpy() / TILE_SIZE).astype(np.int64)
     row = np.floor(df['y0'].to_numpy() / TILE_SIZE).astype(np.int64)
     tile_ids = (row + 10000) * 100000 + (col + 10000)
-    return pd.Series(df[value_col].to_numpy(), index=tile_ids)
+    return pd.Series(df[value_col].to_numpy(dtype=float), index=tile_ids)
 
 
 def load_clean_q_lookup(pred_csv_path, pi_clean):

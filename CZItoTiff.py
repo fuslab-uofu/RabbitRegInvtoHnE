@@ -11,10 +11,10 @@ from TileUtils import CziScene, hne_czi_dir
 from RabbitPathFinder import load_czi_path_overrides
 
 #Now to add pointing so we can go from rabbit number and block to all of this-
-rab_ID='R24-082'
-block_no='block04'
+rab_ID='R24-101'
+block_no='block11'
 # H&E labels (e.g. ["4a", "5a"]) to restrict the run to - None converts every slide in the block
-ONLY_LABELS = ["4a", "5a"]
+ONLY_LABELS = None
 
 # #Path to Savepoint-
 BaseSavePath="//System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData"

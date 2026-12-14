@@ -163,6 +163,30 @@ def PrepExVivoBlockToBlockFace(RabbitID, Block, RabbitFolder):
     )
 
 
+def strip_nii_ext(path):
+    """File name without its .nii / .nii.gz extension."""
+    name = os.path.basename(str(path))
+    for ext in ('.nii.gz', '.nii'):
+        if name.endswith(ext):
+            return name[:-len(ext)]
+    return name
+
+
+def PrepManual(movingimpath, fixedimpath, SlicerTPath):
+    """Resample any moving volume into any fixed volume's space with a given Slicer
+    transform (moving -> fixed), for one-off registrations outside the standard stages,
+    e.g. a rabbit that shifted between its pre- and post-contrast scans. Saved next to
+    the moving volume as {moving}ResampledTo{fixed}.nii.gz, canonicalized for LandMarker."""
+    PrepForLandMarker(
+        movingimpath = movingimpath,
+        fixedimpath  = fixedimpath,
+        SlicerTPath  = SlicerTPath,
+        output_dir   = os.path.dirname(str(movingimpath)),
+        moving_stage = strip_nii_ext(movingimpath),
+        fixed_stage  = strip_nii_ext(fixedimpath),
+    )
+
+
 def discover_ready_blocks(RabbitID, RabbitFolder):
     """Every BlockNN subfolder under this rabbit's ExVivo_MRBlocked/ directory that
     has both prerequisites for a first ExVivo->ExVivoBlock run: the raw Cropped scan,
@@ -221,6 +245,8 @@ STAGES = {
                                   RabbitID, Block, RabbitFolder, DEFAULT_THRESH, DEFAULT_MASKTHRESH, DEFAULT_KERNSIZE),
     "ExVivoBlockToBlockFace": PrepExVivoBlockToBlockFace,
     "AllReadyBlocks":         RunAllReadyBlocks,
+    "Manual":                 lambda RabbitID, Block, RabbitFolder: PrepManual(
+                                  MANUAL_MOVING, MANUAL_FIXED, MANUAL_TRANSFORM),
 }
 
 
@@ -232,13 +258,20 @@ def run_stage(stage, RabbitID, Block, RabbitFolder):
 
 #Set which Rabbit we want, RabbitData is where it all lives, folder structure matters here->
 RabbitFolder='/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData'
-RabbitID="R24-082"
-Block = 4  # not used by InVivoToExVivo or AllReadyBlocks
+RabbitID="R24-104"
+Block = 5  # not used by InVivoToExVivo or AllReadyBlocks
 
 #Which step to re-prep for LandMarker. Only rerun after redoing that step's Slicer affine->
 # "InVivoToExVivo", "ExVivoToExVivoBlock", "ExVivoBlockToBlockFace",
-# or "AllReadyBlocks" for first-time prep of every ready block of a rabbit.
-STAGE = "ExVivoToExVivoBlock"
+# or "AllReadyBlocks" for first-time prep of every ready block of a rabbit,
+# or "Manual" to resample any one volume with any Slicer transform (paths below).
+STAGE = "Manual"
+
+# STAGE = "Manual" only: moving -> fixed with this Slicer .h5. RabbitID/Block are ignored;
+# the output is saved next to the moving volume.
+MANUAL_MOVING    = '/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData/R21-052/InVivo_MR/InVMRDataSets/Day3/55_3D_VIBE_0.5mmIso_cor_registr_preCE.nii.gz'
+MANUAL_FIXED     = '/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData/R21-052/InVivo_MR/InVMRDataSets/Day3/56_3D_VIBE_0.5mmIso_cor_CE.nii.gz'
+MANUAL_TRANSFORM = '/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData/R21-052/InVivo_MR/InVMRDataSets/Day3/Day3_Pre_to_Post_CE.h5'
 
 if __name__ == '__main__':
     run_stage(STAGE, RabbitID, Block, RabbitFolder)

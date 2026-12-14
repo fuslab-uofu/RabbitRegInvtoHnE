@@ -27,6 +27,7 @@ import cv2
 import matplotlib.pyplot as plt
 from ApplyTransforms import ApplySlicerTransform, propagate_tiles_to_day0
 from RabbitPathFinder import find_nii
+from ComposedTransformReg import load_stage_from_paths, _stage_pull_points
 
 os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
 
@@ -91,26 +92,13 @@ MASK_KERNSIZE   = 15
 # (T1/T2 maps etc.) get built.
 RUN_DAY0        = False
 
-# T1/T2 map coronal-slice artifact masking (applied to the native volume,
-# before any resampling/transform). Some acquisitions have one or more whole
-# corrupted coronal slices (extreme bright or negative garbage values across
-# nearly the entire slice) -- confirmed present on multiple rabbits at
-# different slice indices each time, unlike a fixed-position issue. Set
-# MASK_TMAP_ARTIFACTS=False to skip this and resample T1/T2 raw.
-MASK_TMAP_ARTIFACTS = True
-TMAP_Z_THRESH       = 15  # robust (median/MAD) |z|-score cutoff on a coronal
-                          # slice's median intensity -- real tissue variation
-                          # seen so far tops out around |z|~12, confirmed
-                          # artifacts run |z|~50-18000, so 15 cleanly separates
-                          # the two with margin on both sides.
-
-# T1 maps specifically (T2 maps look fine) also have widespread, milder
-# slab-edge artifacts -- degraded fits on the first/last slice of the
-# tissue-containing range -- too mild and inconsistent (sometimes a
-# near-zero clamp, sometimes an elevated-but-still-varying plane) to
-# reliably clear TMAP_Z_THRESH. Rather than chase that with a lower
-# threshold, unconditionally zero the outermost tissue-bearing slice on
-# each end for T1 maps, after the coronal-slice masking above.
+# Rabbits whose Day3 log has an 'End_Special' row moved between the pre-contrast scan
+# Day3_start_to_end.h5 was registered to and the post-contrast End_Special scan (the
+# InVivo_MR reference). Every volume is resampled as usual first, then carried pre -> post
+# contrast through this Slicer affine + LandMarker field, composed and interpolated once.
+# Both live in the rabbit's Day3 folder; the field's fixed volume is the End_Special scan.
+PRE_TO_POST_CE_SLICER_NAME = 'Day3_Pre_to_Post_CE.h5'
+PRE_TO_POST_CE_DFIELD_NAME = 'PreCEtoPostCE.pt'
 
 # ---------------------------------------------------------------------------
 # Normalization config
@@ -348,86 +336,6 @@ def tune_mask_interactively(vol_arr, thresh, maskthresh, kernsize):
         kernsize = int(val) if val else kernsize
 
 
-def is_t_map(path):
-    stem = os.path.basename(path).lower()
-    return 't1map' in stem or 't2map' in stem
-
-
-def flag_bad_coronal_slices(arr, z_thresh=TMAP_Z_THRESH):
-    """Two-sided robust-outlier test on each coronal slice's (axis 2) median
-    intensity, using only finite nonzero voxels -- flags whole corrupted
-    slices (either abnormally bright or abnormally dark/negative), not just
-    background. Returns (bad, z): bad is a (Z,) bool array, z the per-slice
-    robust z-score (median/MAD) for inspection."""
-    finite_nonzero = np.isfinite(arr) & (arr != 0)
-    n = arr.shape[2]
-    slice_med = np.full(n, np.nan)
-    for k in range(n):
-        vals = arr[:, :, k][finite_nonzero[:, :, k]]
-        if vals.size > 20:
-            slice_med[k] = np.median(vals)
-
-    valid = np.isfinite(slice_med)
-    med = np.median(slice_med[valid])
-    mad = np.median(np.abs(slice_med[valid] - med)) + 1e-9
-    z = np.full(n, np.nan)
-    z[valid] = (slice_med[valid] - med) / (1.4826 * mad)
-
-    bad = np.zeros(n, dtype=bool)
-    bad[valid] = np.abs(z[valid]) > z_thresh
-    return bad, z
-
-
-def mask_bad_coronal_slices(path, z_thresh=TMAP_Z_THRESH, out_dir=None):
-    """Loads a T1/T2 map, zeros out any coronal slice flagged as a corrupted
-    outlier plane, and saves a copy for downstream resampling to use in
-    place of the raw file. Returns the new path, or the original path
-    unchanged if nothing was flagged."""
-    img = nib.load(path)
-    arr = img.get_fdata(dtype=np.float32)
-    bad, z = flag_bad_coronal_slices(arr, z_thresh)
-    if not bad.any():
-        return path
-
-    flagged = np.where(bad)[0]
-    print(f"  [{os.path.basename(path)}] masking {bad.sum()} corrupted coronal "
-          f"slice(s): {list(flagged)} (z={[f'{z[i]:.0f}' for i in flagged]})")
-    arr[:, :, bad] = 0.0
-
-    stem = os.path.basename(path).replace('.nii.gz', '')
-    out_dir = out_dir or tempfile.gettempdir()
-    out_path = os.path.join(out_dir, f'{stem}_slicemasked.nii.gz')
-    nib.save(nib.Nifti1Image(arr, img.affine, img.header), out_path)
-    return out_path
-
-
-def is_t1_map(path):
-    return 't1map' in os.path.basename(path).lower()
-
-
-def zero_edge_tissue_planes(path, out_dir=None):
-    """Zero the first and last coronal (axis 2) slice containing any nonzero
-    voxels. T1 map slab-edge slices have degraded fits too mild/inconsistent
-    to reliably clear flag_bad_coronal_slices' outlier threshold, so these
-    are stripped unconditionally instead of via the z-score test."""
-    img = nib.load(path)
-    arr = img.get_fdata(dtype=np.float32)
-    tissue_slices = np.where(np.any(arr != 0, axis=(0, 1)))[0]
-    if tissue_slices.size < 3:
-        return path
-
-    first, last = tissue_slices[0], tissue_slices[-1]
-    print(f"  [{os.path.basename(path)}] zeroing edge coronal slices {first} and {last}")
-    arr[:, :, first] = 0.0
-    arr[:, :, last] = 0.0
-
-    stem = os.path.basename(path).replace('.nii.gz', '')
-    out_dir = out_dir or tempfile.gettempdir()
-    out_path = os.path.join(out_dir, f'{stem}_edgezeroed.nii.gz')
-    nib.save(nib.Nifti1Image(arr, img.affine, img.header), out_path)
-    return out_path
-
-
 # ---------------------------------------------------------------------------
 # Core: build dense Day3_end → Day0 displacement field
 # ---------------------------------------------------------------------------
@@ -519,6 +427,30 @@ def resample_with_field(vol_arr, voxel_field, order=1):
     """
     coords = voxel_field.reshape(-1, 3).T  # (3, N)
     return map_coordinates(vol_arr, coords, order=order, mode='constant', cval=0).reshape(voxel_field.shape[:3])
+
+
+def build_pre_to_post_ce_field(day3_end_nib, fixed_path, slicer_path, dfield_path):
+    """
+    For every voxel of the Day3_end (post-contrast) grid, the Day3_end-grid voxel coordinate
+    to sample a pre-contrast-frame volume at -- the volume already resampled onto that grid --
+    pulled through the pre -> post contrast Slicer affine + LandMarker field composed into one
+    mapping (ComposedTransformReg's stage pull), so applying it interpolates only once.
+    Returns ((X, Y, Z, 3) float32 voxel coords, (X, Y, Z) bool mask of voxels outside the field).
+    """
+    stage = load_stage_from_paths(fixed_path, slicer_path, dfield_path, label='PreCE->PostCE')
+    X, Y, Z = day3_end_nib.shape
+    xi, yi, zi = np.mgrid[0:X, 0:Y, 0:Z]
+    hom = np.column_stack([xi.ravel(), yi.ravel(), zi.ravel(), np.ones(X * Y * Z)])
+    post_ras = (day3_end_nib.affine @ hom.T).T[:, :3]
+    del xi, yi, zi, hom
+
+    pre_ras, outside = _stage_pull_points(post_ras, stage)
+    del post_ras
+    hom = np.column_stack([pre_ras, np.ones(len(pre_ras))])
+    pre_vox = (np.linalg.inv(day3_end_nib.affine) @ hom.T).T[:, :3]
+    print(f"  {outside.sum():,}/{outside.size:,} voxels ({100 * outside.mean():.2f}%) fall outside "
+          f"the LandMarker field -- filled with 0")
+    return pre_vox.reshape(X, Y, Z, 3).astype(np.float32), outside.reshape(X, Y, Z)
 
 
 # ---------------------------------------------------------------------------
@@ -627,7 +559,9 @@ def run_for_rabbit(rabbit_id):
         os.makedirs(NORM2_OUT_DIR, exist_ok=True)
 
     _day3 = _load_day3_log(DAY3_DIR, rabbit_id)
-    DAY3_END_PATH     = _day3['End'][0]
+    # The saved structural output is named after the true end-of-Day3 scan: End_Special
+    # when the rabbit has one (see PRE_TO_POST_CE_*), otherwise End.
+    DAY3_END_PATH     = (_day3.get('End_Special') or _day3['End'])[0]
     DAY3_START_STRUCT = _day3['Fixed'][0]
     DAY3_START_EXTRA  = _day3.get('Start', [])
     print("Day3 Extras- ", DAY3_START_EXTRA)
@@ -648,6 +582,24 @@ def run_for_rabbit(rabbit_id):
         raise FileNotFoundError(f"{SLICER_TRANSFORM_PATH} not found")
     print(f'Loading {os.path.basename(SLICER_TRANSFORM_PATH)}...')
     slicer_transform = _load_transform(SLICER_TRANSFORM_PATH)
+
+    pre_to_post_ce = None
+    if 'End_Special' in _day3:
+        print("End_Special found -- building the pre -> post contrast field ...")
+        pre_to_post_ce = build_pre_to_post_ce_field(
+            day3_end_nib, _day3['End_Special'][0],
+            os.path.join(DAY3_DIR, PRE_TO_POST_CE_SLICER_NAME),
+            os.path.join(DAY3_DIR, PRE_TO_POST_CE_DFIELD_NAME))
+
+    def to_post_ce(arr):
+        """Carry a pre-contrast-frame volume on the Day3_end grid into the post-contrast
+        frame; unchanged for rabbits without End_Special."""
+        if pre_to_post_ce is None:
+            return arr
+        coords, outside = pre_to_post_ce
+        arr = resample_with_field(arr, coords, order=INTERP_ORDER)
+        arr[outside] = 0
+        return arr
 
     # Normalized-copy settings shared by every save_registered() call below
     norm_kwargs = {'norm_out_dir': NORM_OUT_DIR if SAVE_NORMALIZED else None}
@@ -687,14 +639,9 @@ def run_for_rabbit(rabbit_id):
         print(nib.load(path).header.get_data_dtype())
         h = nib.load(path).header
         print(h.get_slope_inter())  # (scl_slope, scl_inter)
-        resample_path = path
-        if MASK_TMAP_ARTIFACTS and is_t_map(path):
-            resample_path = mask_bad_coronal_slices(path)
-            if is_t1_map(path):
-                resample_path = zero_edge_tissue_planes(resample_path)
         print(f"Resampling {stem} → Day3_end ...")
         _interp = {0: sitk.sitkNearestNeighbor, 1: sitk.sitkLinear}[INTERP_ORDER]
-        arr = ApplySlicerTransform(resample_path, INVIVO_REF_PATH, SLICER_TRANSFORM_PATH, interpolator=_interp)
+        arr = to_post_ce(ApplySlicerTransform(path, INVIVO_REF_PATH, SLICER_TRANSFORM_PATH, interpolator=_interp))
 
         print(f"  arr dtype: {arr.dtype}")
         print(f"  unique values sample: {np.unique(arr[arr > 0])[:20]}")
@@ -712,13 +659,8 @@ def run_for_rabbit(rabbit_id):
             print(f"Skipping (not found): {path}")
             continue
         stem = os.path.basename(path).replace('.nii.gz', '')
-        resample_path = path
-        if MASK_TMAP_ARTIFACTS and is_t_map(path):
-            resample_path = mask_bad_coronal_slices(path)
-            if is_t1_map(path):
-                resample_path = zero_edge_tissue_planes(resample_path)
         print(f"Resampling {stem} → Day3_end grid (no transform) ...")
-        arr = resample_to_grid(resample_path, day3_end_sitk, interpolator=_interp)
+        arr = to_post_ce(resample_to_grid(path, day3_end_sitk, interpolator=_interp))
         if APPLY_MASK:
             arr = arr * mask
         save_registered(arr, stem, day3_end_nib, OUT_DIR, **norm_kwargs)
@@ -747,7 +689,7 @@ def run_for_rabbit(rabbit_id):
             stem = os.path.basename(path).replace('.nii.gz', '')
             print(f"Resampling Day0/{stem} → Day3_end ...")
             vol_arr = nib.load(path).get_fdata(dtype=np.float32)
-            arr     = resample_with_field(vol_arr, voxel_field, order=INTERP_ORDER)
+            arr     = to_post_ce(resample_with_field(vol_arr, voxel_field, order=INTERP_ORDER))
             if APPLY_MASK:
                 arr = arr * mask
             save_registered(arr, stem, day3_end_nib, OUT_DIR, **norm_kwargs)
@@ -756,9 +698,12 @@ def run_for_rabbit(rabbit_id):
 
     print(f"All done ({rabbit_id}).")
 
+RABBIT_IDS = ['R21-052']
 
 if __name__ == '__main__':
-    for _rabbit_id in _load_rabbit_ids(READY_RABBITS_CSV):
+
+
+    for _rabbit_id in RABBIT_IDS or _load_rabbit_ids(READY_RABBITS_CSV):
         run_for_rabbit(_rabbit_id)
 
 

@@ -2,11 +2,14 @@ import os
 import re
 import sys
 from pathlib import Path
+import cv2
 import numpy as np
+import skimage as ski
 from PIL import Image
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-                             QSlider, QSpinBox, QLabel, QGroupBox, QPushButton, QFileDialog)
-from PyQt5.QtCore import Qt, QPoint
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSlider,
+                             QSpinBox, QDoubleSpinBox, QComboBox, QLabel, QGroupBox, QPushButton,
+                             QFileDialog)
+from PyQt5.QtCore import Qt, QPointF
 import PyQt5.sip
 sys.modules.setdefault('sip', PyQt5.sip)  # landmark .npy files pickle QPoint/QPointF objects,
                                            # whose unpickler does a bare `import sip`, not `PyQt5.sip`
@@ -16,8 +19,7 @@ import matplotlib.pyplot as plt
 
 # Default folder the file pickers open into -- just a convenience starting
 # point, any rabbit/block's CroppedImages folder can be browsed to instead.
-DEFAULT_BROWSE_DIR = ('/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/'
-                      'RabbitData/R24-104/BlockFace_RGB/Block06/CroppedImages')
+DEFAULT_BROWSE_DIR = ('/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData/R24-101/HnE/Block11')
 
 # gui_he2blk.py (the tool that produces Registered/*.png + Landmarks/*.npy)
 # saves landmark points in its own downscaled display coordinates
@@ -25,6 +27,64 @@ DEFAULT_BROWSE_DIR = ('/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitR
 # from its `sf1234 = 3` constant and the `* sf1234` rescale it applies before
 # actually using the points for a warp. Must match that constant exactly.
 DISPLAY_SCALE = 3
+
+# What the moving image is and which landmark side follows it on save:
+#   BLOCKFACE_MODE: moving = a BlockFace CroppedImages TIFF; its Registered PNG and the
+#     BlockFace-side landmarks (landmarks[0]) move with it.
+#   HNE_RESCAN_MODE: reference = a new rescan's HnE_IMG_####.tif in HnE/BlockNN, moving = the
+#     old scan of the same glass slide; the H&E-side landmarks (landmarks[1]) are carried onto
+#     the new scan and the Registered PNG is re-rendered from it, so the slide needs no new
+#     landmarking.
+BLOCKFACE_MODE = "BlockFace"
+HNE_RESCAN_MODE = "H&E rescan"
+ROTATION_STEPS_PER_DEGREE = 10  # rotation slider resolution: 0.1 degree
+
+
+def rigid_transform_matrix(angle_deg, dx, dy, center):
+    """2x3 forward map from moving-image (x, y) pixels to output pixels: rotate by angle_deg
+    about center (counterclockwise as displayed, y pointing down), then shift by (dx, dy)."""
+    theta = np.deg2rad(angle_deg)
+    rotation = np.array([[np.cos(theta), np.sin(theta)],
+                         [-np.sin(theta), np.cos(theta)]])
+    center = np.asarray(center, dtype=float)
+    offset = center - rotation @ center + np.array([dx, dy], dtype=float)
+    return np.hstack([rotation, offset[:, None]])
+
+
+def transform_points(points_xy, matrix):
+    """(N, 2) (x, y) points through a 2x3 forward map."""
+    points_xy = np.asarray(points_xy, dtype=float)
+    return points_xy @ matrix[:, :2].T + matrix[:, 2]
+
+
+def rigid_transform_image(img, angle_deg, dx, dy, out_shape=None):
+    """img rotated by angle_deg about its own centre, then shifted by (dx, dy), on an output
+    canvas of out_shape (rows, cols; default img's own), black where nothing maps. With no
+    rotation onto its own canvas this is translate_image exactly (no resampling)."""
+    h, w = img.shape[:2]
+    out_h, out_w = out_shape if out_shape is not None else (h, w)
+    if angle_deg == 0 and (out_h, out_w) == (h, w):
+        return translate_image(img, dx, dy)
+    matrix = rigid_transform_matrix(angle_deg, dx, dy, ((w - 1) / 2, (h - 1) / 2))
+    # PIL's AFFINE takes the inverse map: output pixel -> moving-image pixel.
+    inverse = cv2.invertAffineTransform(matrix)
+    out = Image.fromarray(img).transform((out_w, out_h), Image.Transform.AFFINE,
+                                         data=tuple(inverse.ravel()),
+                                         resample=Image.Resampling.BILINEAR)
+    return np.array(out)
+
+
+def render_registered_hne(hne_tif_path, landmarks, registered_shape):
+    """The Registered PNG for an H&E TIFF and its landmarks, rendered exactly as gui_he2blk.py's
+    thin_plate (BGR in and out, TPS from BlockFace to H&E points, rescaled to 0-255 uint8) onto
+    the BlockFace grid of registered_shape (rows, cols, channels)."""
+    hne_img = cv2.imread(str(hne_tif_path))
+    bf_points = np.array([[p.x(), p.y()] for p in landmarks[0]]) * DISPLAY_SCALE
+    hne_points = np.array([[p.x(), p.y()] for p in landmarks[1]]) * DISPLAY_SCALE
+    splines = ski.transform.ThinPlateSplineTransform()
+    splines.estimate(bf_points, hne_points)
+    warped = ski.transform.warp(hne_img, splines, output_shape=registered_shape)
+    return (warped / np.max(warped) * 255).astype(np.uint8)
 
 
 def translate_image(img, dx, dy):
@@ -87,15 +147,31 @@ def find_hne_paths(moving_path):
     hne_block_dir = rabbase / 'HnE' / block_name
 
     img_int = int(re.search(r'\d+', moving_path.stem).group())
+    return _find_registered_and_landmarks(hne_block_dir, img_int)
+
+
+def _find_registered_and_landmarks(hne_block_dir, img_int):
     reg_path = _find_by_img_number(hne_block_dir / 'Registered', '.png', img_int)
     lm_path = _find_by_img_number(hne_block_dir / 'Landmarks', '.npy', img_int)
     return reg_path, lm_path
 
 
+def img_number(path):
+    """The slice number in an HnE_IMG_####.tif / IMG####Reg.png style filename."""
+    return int(re.search(r'\d+', Path(path).stem).group())
+
+
+def find_rescan_paths(reference_path):
+    """Given a new rescan's HnE/BlockNN/HnE_IMG_####.tif, locates that slice's Registered PNG
+    and Landmarks .npy in the same block folder. Returns (registered_path, landmarks_path),
+    each None if not found."""
+    return _find_registered_and_landmarks(Path(reference_path).parent, img_number(reference_path))
+
+
 class BlockFaceTranslationTool(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("BlockFace Translation Tool")
+        self.setWindowTitle("BlockFace / H&E Rescan Alignment Tool")
         self.setGeometry(100, 100, 1000, 900)
 
         self.reference_path = None
@@ -126,6 +202,18 @@ class BlockFaceTranslationTool(QMainWindow):
         controls_box = QGroupBox("Alignment Controls")
         controls_layout = QVBoxLayout()
 
+        # --- Mode ---
+        mode_layout = QHBoxLayout()
+        mode_layout.addWidget(QLabel("Mode:"))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem(f"{BLOCKFACE_MODE}: moving = BlockFace TIFF (shifts Reg.png + BlockFace landmarks)",
+                                BLOCKFACE_MODE)
+        self.mode_combo.addItem(f"{HNE_RESCAN_MODE}: reference = new HnE_IMG tif, moving = old scan "
+                                f"(moves H&E landmarks, re-renders Reg.png)", HNE_RESCAN_MODE)
+        self.mode_combo.currentIndexChanged.connect(self.on_mode_changed)
+        mode_layout.addWidget(self.mode_combo, stretch=1)
+        controls_layout.addLayout(mode_layout)
+
         # --- File pickers ---
         file_layout = QHBoxLayout()
         self.load_ref_btn = QPushButton("Load Reference Image...")
@@ -144,10 +232,14 @@ class BlockFaceTranslationTool(QMainWindow):
         controls_layout.addWidget(self.hne_status_label)
 
         # --- X / Y translation sliders, each paired with a spinbox for exact entry ---
-        self.x_slider, self.x_spin, x_row = self._make_translation_row("X shift (px):", self.on_shift_changed)
-        self.y_slider, self.y_spin, y_row = self._make_translation_row("Y shift (px):", self.on_shift_changed)
+        self.x_slider, self.x_spin, x_row = self._make_slider_row("X shift (px):", self.on_shift_changed)
+        self.y_slider, self.y_spin, y_row = self._make_slider_row("Y shift (px):", self.on_shift_changed)
+        # Counterclockwise as displayed, about the moving image's centre.
+        self.rot_slider, self.rot_spin, rot_row = self._make_slider_row(
+            "Rotation (deg):", self.on_shift_changed, limit=180, steps_per_unit=ROTATION_STEPS_PER_DEGREE)
         controls_layout.addLayout(x_row)
         controls_layout.addLayout(y_row)
+        controls_layout.addLayout(rot_row)
 
         # --- Opacity slider ---
         opacity_layout = QHBoxLayout()
@@ -164,7 +256,7 @@ class BlockFaceTranslationTool(QMainWindow):
 
         # --- Save + status ---
         save_layout = QHBoxLayout()
-        self.save_btn = QPushButton("Save Translated Image")
+        self.save_btn = QPushButton("Save")
         self.save_btn.clicked.connect(self.save_translated)
         self.status_label = QLabel("")
         save_layout.addWidget(self.save_btn)
@@ -174,31 +266,39 @@ class BlockFaceTranslationTool(QMainWindow):
         controls_box.setLayout(controls_layout)
         main_layout.addWidget(controls_box)
 
-    def _make_translation_row(self, label_text, on_change):
+    def _make_slider_row(self, label_text, on_change, limit=500, steps_per_unit=1):
+        """Slider + spinbox pair over -limit..limit. The slider moves in 1/steps_per_unit
+        units (QSlider is integer-only), so the spinbox is a QDoubleSpinBox when
+        steps_per_unit > 1; the spinbox always holds the value in real units."""
         row = QHBoxLayout()
         row.addWidget(QLabel(label_text))
 
         slider = QSlider(Qt.Horizontal)
-        slider.setMinimum(-500)
-        slider.setMaximum(500)
+        slider.setMinimum(-limit * steps_per_unit)
+        slider.setMaximum(limit * steps_per_unit)
         slider.setValue(0)
 
-        spin = QSpinBox()
-        spin.setMinimum(-500)
-        spin.setMaximum(500)
+        if steps_per_unit == 1:
+            spin = QSpinBox()
+        else:
+            spin = QDoubleSpinBox()
+            spin.setDecimals(len(str(steps_per_unit)) - 1)
+            spin.setSingleStep(1 / steps_per_unit)
+        spin.setMinimum(-limit)
+        spin.setMaximum(limit)
         spin.setValue(0)
 
         # Slider and spinbox stay in sync with each other; either one can drive
-        # the shift, so blockSignals prevents the mutual updates from looping.
+        # the value, so blockSignals prevents the mutual updates from looping.
         def slider_to_spin(value):
             spin.blockSignals(True)
-            spin.setValue(value)
+            spin.setValue(value if steps_per_unit == 1 else value / steps_per_unit)
             spin.blockSignals(False)
             on_change()
 
         def spin_to_slider(value):
             slider.blockSignals(True)
-            slider.setValue(value)
+            slider.setValue(int(round(value * steps_per_unit)))
             slider.blockSignals(False)
             on_change()
 
@@ -230,6 +330,7 @@ class BlockFaceTranslationTool(QMainWindow):
         self.reference_path = path
         self.reference_arr = np.array(Image.open(path))
         self.ref_label.setText(f"Reference: {os.path.basename(path)}")
+        self._load_hne_pair()
         self.update_plot()
 
     def load_moving(self):
@@ -241,21 +342,41 @@ class BlockFaceTranslationTool(QMainWindow):
         self.moving_arr = np.array(Image.open(path))
         self.moving_label.setText(f"Moving: {os.path.basename(path)}")
 
-        # Reset any shift left over from a previously loaded image, and size
-        # the sliders to this image's own dimensions.
+        # Reset any shift/rotation left over from a previously loaded image, and
+        # size the shift sliders to this image's own dimensions.
         h, w = self.moving_arr.shape[:2]
         self._set_shift_range(w, h)
         self.x_slider.setValue(0)
         self.y_slider.setValue(0)
+        self.rot_slider.setValue(0)
 
-        self._load_hne_pair(path)
+        self._load_hne_pair()
 
         self.update_plot()
 
-    def _load_hne_pair(self, moving_path):
-        """Looks for a Registered H&E PNG + Landmarks .npy matching this
-        BlockFace slice, so both can be shifted in step with it on save."""
-        self.registered_path, self.landmarks_path = find_hne_paths(moving_path)
+    def mode(self):
+        return self.mode_combo.currentData()
+
+    def on_mode_changed(self):
+        self._load_hne_pair()
+        self.update_plot()
+
+    def _load_hne_pair(self):
+        """Looks for the slice's Registered H&E PNG + Landmarks .npy: next to the
+        moving BlockFace TIFF's H&E block folder in BlockFace mode, next to the
+        reference (new scan) in H&E rescan mode."""
+        if self.mode() == BLOCKFACE_MODE:
+            source_path, needed = self.moving_path, "a moving BlockFace TIFF"
+            finder = find_hne_paths
+        else:
+            source_path, needed = self.reference_path, "the new HnE_IMG tif as reference"
+            finder = find_rescan_paths
+        if source_path is None:
+            self.registered_path = self.landmarks_path = None
+            self.registered_arr = self.landmarks = None
+            self.hne_status_label.setText(f"Registered H&E / landmarks: (load {needed} first)")
+            return
+        self.registered_path, self.landmarks_path = finder(source_path)
 
         self.registered_arr = (np.array(Image.open(self.registered_path))
                                if self.registered_path else None)
@@ -279,17 +400,24 @@ class BlockFaceTranslationTool(QMainWindow):
     def update_plot(self):
         self.ax.clear()
 
+        rescan_mode = self.mode() == HNE_RESCAN_MODE
         if self.reference_arr is not None:
-            if (self.moving_arr is not None
-                    and self.reference_arr.shape[:2] != self.moving_arr.shape[:2]):
-                self.status_label.setText(
-                    "WARNING: reference and moving image sizes differ -- overlay may look misleading")
+            if self.moving_arr is not None:
+                if rescan_mode and img_number(self.reference_path) != img_number(self.moving_path):
+                    self.status_label.setText(
+                        "WARNING: reference and moving slice numbers differ -- not the same slide?")
+                elif not rescan_mode and self.reference_arr.shape[:2] != self.moving_arr.shape[:2]:
+                    self.status_label.setText(
+                        "WARNING: reference and moving image sizes differ -- overlay may look misleading")
             self.ax.imshow(self.reference_arr)
 
         if self.moving_arr is not None:
-            dx = self.x_slider.value()
-            dy = self.y_slider.value()
-            self.shifted_arr = translate_image(self.moving_arr, dx, dy)
+            dx, dy, angle = self.current_transform()
+            # In rescan mode the old scan is drawn onto the new scan's canvas, which
+            # can be a different size; BlockFace mode keeps the moving image's own.
+            out_shape = (self.reference_arr.shape[:2]
+                         if rescan_mode and self.reference_arr is not None else None)
+            self.shifted_arr = rigid_transform_image(self.moving_arr, angle, dx, dy, out_shape)
             opacity = self.opacity_slider.value() / 100
             self.ax.imshow(self.shifted_arr, alpha=opacity)
 
@@ -301,53 +429,98 @@ class BlockFaceTranslationTool(QMainWindow):
         self.figure.tight_layout()
         self.canvas.draw_idle()
 
+    def current_transform(self):
+        """(dx, dy, angle_deg) as currently set."""
+        return self.x_slider.value(), self.y_slider.value(), self.rot_slider.value() / ROTATION_STEPS_PER_DEGREE
+
+    def moved_landmark_points(self, points, moving_shape):
+        """Landmark points (gui_he2blk display coordinates) carried through the current
+        rotation + shift of a moving image of moving_shape, the image they were placed on.
+        Display coordinates are image pixels / DISPLAY_SCALE, so they are scaled up, moved
+        and scaled back. QPointF keeps the sub-pixel positions a rotation produces."""
+        dx, dy, angle = self.current_transform()
+        h, w = moving_shape[:2]
+        matrix = rigid_transform_matrix(angle, dx, dy, ((w - 1) / 2, (h - 1) / 2))
+        xy = np.array([[p.x(), p.y()] for p in points]) * DISPLAY_SCALE
+        moved = transform_points(xy, matrix) / DISPLAY_SCALE
+        return [QPointF(x, y) for x, y in moved]
+
     def save_translated(self):
         if self.moving_path is None or self.shifted_arr is None:
-            self.status_label.setText("Load an image to translate first.")
+            self.status_label.setText("Load an image to move first.")
             return
+        if self.mode() == BLOCKFACE_MODE:
+            self.save_blockface()
+        else:
+            self.save_hne_rescan()
 
-        # Saved to the Desktop rather than back onto ceph -- ceph is a pain to
-        # work with for repeated small writes, and this also keeps a second
-        # copy out of CroppedImages itself, which BlockFaceToNifti() globs
-        # directly (a second file there would double-count this slice).
-        moving_name = os.path.basename(self.moving_path)
-        rabbit_id, block = parse_rabbit_block(self.moving_path)
+    def output_dir(self, path):
+        """Desktop output folder for path's rabbit/block. Saved to the Desktop rather
+        than back onto ceph -- ceph is a pain to work with for repeated small writes,
+        and this also keeps second copies out of the pipeline folders themselves (e.g.
+        CroppedImages, which BlockFaceToNifti() globs directly -- a second file there
+        would double-count this slice). Check the output, then copy it over by hand."""
+        rabbit_id, block = parse_rabbit_block(path)
         out_dir = os.path.join(os.path.expanduser("~/Desktop"),
                                "BlockFaceTranslationTool_Output", rabbit_id, block)
         os.makedirs(out_dir, exist_ok=True)
-        out_path = os.path.join(out_dir, moving_name)
+        return out_dir
 
-        Image.fromarray(self.shifted_arr).save(out_path)
-        dx, dy = self.x_slider.value(), self.y_slider.value()
+    def report_saved(self, out_dir, saved):
+        dx, dy, angle = self.current_transform()
+        message = f"Saved (dx={dx}, dy={dy}, rotation={angle} deg) -> {out_dir}: {', '.join(saved)}"
+        print(message)
+        self.status_label.setText(message)
+
+    def save_blockface(self):
+        moving_name = os.path.basename(self.moving_path)
+        out_dir = self.output_dir(self.moving_path)
+        Image.fromarray(self.shifted_arr).save(os.path.join(out_dir, moving_name))
+        dx, dy, angle = self.current_transform()
         saved = [moving_name]
 
         # Registered H&E PNG shares the BlockFace TIFF's exact pixel grid
         # (verified: both 2150x2800 for R24-104/Block06), so the identical
-        # shift keeps them aligned with each other.
+        # rotation + shift keeps them aligned with each other.
         if self.registered_arr is not None:
             if self.registered_arr.shape[:2] == self.moving_arr.shape[:2]:
-                shifted_reg = translate_image(self.registered_arr, dx, dy)
-                Image.fromarray(shifted_reg).save(os.path.join(out_dir, self.registered_path.name))
+                moved_reg = rigid_transform_image(self.registered_arr, angle, dx, dy)
+                Image.fromarray(moved_reg).save(os.path.join(out_dir, self.registered_path.name))
                 saved.append(self.registered_path.name)
             else:
                 self.status_label.setText(
                     "WARNING: Registered PNG size differs from moving image -- skipped, saved BlockFace only")
 
-        # Landmarks are stored in gui_he2blk.py's downscaled display
-        # coordinates, so the pixel shift is divided by DISPLAY_SCALE.
-        # landmarks[0] is BlockFace-side (shifts with the image);
+        # landmarks[0] is BlockFace-side (moves with the image);
         # landmarks[1] is H&E-side (unchanged -- the H&E slide didn't move).
         if self.landmarks is not None:
-            shifted_bf_points = [
-                QPoint(int(round(p.x() + dx / DISPLAY_SCALE)), int(round(p.y() + dy / DISPLAY_SCALE)))
-                for p in self.landmarks[0]
-            ]
-            hne_points = list(self.landmarks[1])
-            np.save(os.path.join(out_dir, self.landmarks_path.name), [shifted_bf_points, hne_points])
+            moved_bf_points = self.moved_landmark_points(self.landmarks[0], self.moving_arr.shape)
+            np.save(os.path.join(out_dir, self.landmarks_path.name), [moved_bf_points, list(self.landmarks[1])])
             saved.append(self.landmarks_path.name)
 
-        print(f"Saved (dx={dx}, dy={dy}) -> {out_dir}: {', '.join(saved)}")
-        self.status_label.setText(f"Saved (dx={dx}, dy={dy}) -> {out_dir}: {', '.join(saved)}")
+        self.report_saved(out_dir, saved)
+
+    def save_hne_rescan(self):
+        """New landmarks with the H&E-side points (placed on the old scan) carried onto the
+        new scan, and the Registered PNG re-rendered from the new scan with them. The
+        BlockFace-side points stay as they are: the BlockFace didn't change."""
+        if self.reference_path is None:
+            self.status_label.setText("Load the new HnE_IMG tif as the reference first.")
+            return
+        if self.landmarks is None or self.registered_arr is None:
+            self.status_label.setText("Need both the Registered PNG and Landmarks .npy next to the "
+                                      "reference -- see the line above the sliders.")
+            return
+        out_dir = self.output_dir(self.reference_path)
+
+        moved_hne_points = self.moved_landmark_points(self.landmarks[1], self.moving_arr.shape)
+        new_landmarks = [list(self.landmarks[0]), moved_hne_points]
+        np.save(os.path.join(out_dir, self.landmarks_path.name), new_landmarks)
+
+        registered = render_registered_hne(self.reference_path, new_landmarks, self.registered_arr.shape)
+        cv2.imwrite(os.path.join(out_dir, self.registered_path.name), registered)
+
+        self.report_saved(out_dir, [self.landmarks_path.name, self.registered_path.name])
 
 
 if __name__ == '__main__':

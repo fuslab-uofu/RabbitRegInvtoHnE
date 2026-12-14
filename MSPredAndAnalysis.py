@@ -12,9 +12,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
 from scipy.stats import pearsonr, spearmanr
-from sklearn.decomposition import PCA
 from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
-from sklearn.preprocessing import StandardScaler
 from MultiRabAnalysis import build_model
 from CombineBlockNiftis import mean_over_blocks
 from PullMRFeaturesByVoxel import mr_grid_reference
@@ -272,32 +270,6 @@ def print_correlation_tables(corr, value='spearman_rho', top_n=25):
         print(summary.round(3).head(top_n))
 
 
-def pooled_feature_pca(tables, n_components=10):
-    """Pooled PCA of the standardized MR features over every block's valid voxels. Returns
-    (scores: one row per voxel with rabbit, block, vx/vy/vz, target and PC columns; loadings: one row
-    per predictor; explained: variance fraction per PC)."""
-    masks = [valid_row_mask(t.mr_features, t.target) for t in tables]
-    features = np.vstack([t.mr_features[m] for t, m in zip(tables, masks)])
-    pca = PCA(n_components=n_components)
-    pc_scores = pca.fit_transform(StandardScaler().fit_transform(features))
-    components = pca.components_.copy()
-    # PCA signs are arbitrary: orient PC1 so that it increases with T1w CE intensity.
-    if components[0, list(tables[0].predictor_names).index('T1w CE Day 3')] < 0:
-        pc_scores[:, 0] *= -1
-        components[0] *= -1
-
-    pc_names = [f'PC{k + 1}' for k in range(n_components)]
-    scores = pd.DataFrame(pc_scores, columns=pc_names)
-    scores.insert(0, 'target', np.concatenate([t.target[m] for t, m in zip(tables, masks)]))
-    for axis in ('vz', 'vy', 'vx'):
-        scores.insert(0, axis, np.concatenate([getattr(t, axis)[m] for t, m in zip(tables, masks)]))
-    scores.insert(0, 'block', np.concatenate([np.full(m.sum(), t.block_num) for t, m in zip(tables, masks)]))
-    scores.insert(0, 'rabbit', np.concatenate([np.full(m.sum(), t.rabbit_id) for t, m in zip(tables, masks)]))
-    loadings = pd.DataFrame(components.T, index=tables[0].predictor_names, columns=pc_names)
-    explained = pd.Series(pca.explained_variance_ratio_, index=pc_names, name='explained_variance_ratio')
-    return scores, loadings, explained
-
-
 # What one cross-validation fold holds out, named per table:
 #   'loro' = a whole rabbit (all of its blocks together), trained on every other rabbit;
 #   'lobo' = one block, trained ONLY on the same rabbit's other blocks (no other rabbits), i.e.
@@ -517,22 +489,6 @@ def voxel_class_labels(vx, vy, vz, label_path, target_grid_path):
         raise ValueError(f"Label map grid {labels.shape} isn't the H&E target grid {target.shape} "
                          f"(voxels don't line up):\n  {label_path}\n  {target_grid_path}")
     return np.asanyarray(labels.dataobj)[rounded[0], rounded[1], rounded[2]]
-
-
-def class_fraction_tables(tables, class_name, label_source, base_dir):
-    """tables with each row's target replaced by its voxel's fraction of class_name, read from
-    ProjectClassPredictionsToMR.py's MR-grid map for label_source (NaN where no H&E covers the
-    voxel; those rows are dropped by valid_row_mask)."""
-    out = []
-    for t in tables:
-        prefix = f'R{t.rabbit_id}_Block{t.block_num:02d}'
-        fraction_path = (Path(__file__).parent / 'TestData' / f'{prefix}_ClassPredictions_{label_source}'
-                         / f'{prefix}_MR_{class_name}_fraction.nii.gz')
-        target_grid_path = os.path.join(block_analysis_dir(base_dir, t.rabbit_id, t.block_num),
-                                        f'{prefix}_RL_iter1.nii.gz')
-        fraction = voxel_class_labels(t.vx, t.vy, t.vz, fraction_path, target_grid_path)
-        out.append(t._replace(target=np.asarray(fraction, dtype=float)))
-    return out
 
 
 METRIC_LABELS = {'r2': 'R²', 'rmse': 'RMSE', 'mae': 'MAE', 'pearson_r': 'Pearson r', 'spearman_rho': 'Spearman ρ'}
@@ -829,7 +785,6 @@ if __name__ == '__main__':
     # 'loro' = hold out a whole rabbit (all its blocks) per fold, train on the other rabbits;
     # 'lobo' = hold out one block, train only on that rabbit's other blocks (multi-block rabbits only).
     CV_MODE = 'loro'
-    RUN_PCA = True  # pooled PCA of the voxel table's MR features, saved for building figures
     SHOW_CORR_PLOTS = True  # correlation dot plot + raw MR vs H&E scatter (per block and pooled)
     # Outputs go to RadPathPredictions/<label source or FEATURE_COL>_<MR_NORM_DIR>_<N>blocks/ on ceph
     # (N = blocks loaded): one <stage>_<CV_MODE> folder per stage (metrics, predictions/, figures/)
@@ -852,7 +807,7 @@ if __name__ == '__main__':
 
     if 'stage2' in STAGES:
         raise ValueError("Stage 2 runs in PatchEmbeddingPredAndAnalysis.py; remove it from STAGES here")
-    # Only the tables some stage (or the voxel correlations/PCA) needs are loaded.
+    # Only the tables some stage (or the voxel correlations) needs are loaded.
     needed_tables = {STAGE_TABLES[s] for s in STAGES} | {'voxel'}
     tables_by_kind = {kind: load_feature_tables(*STAGE_CSV_NAMES[kind]) for kind in sorted(needed_tables)}
     voxel_tables = tables_by_kind['voxel']
@@ -889,13 +844,6 @@ if __name__ == '__main__':
                                                  target_label=target_name),
                         corr_pca_dir, f'{target_col}_scatter_pooled')
             plt.show() if SHOW_FIGURES else plt.close('all')
-
-    if RUN_PCA:
-        scores, loadings, explained = pooled_feature_pca(voxel_tables)
-        scores.to_csv(os.path.join(corr_pca_dir, 'pca_scores.csv'), index=False, float_format='%.5g')
-        loadings.to_csv(os.path.join(corr_pca_dir, 'pca_loadings.csv'), index_label='predictor')
-        explained.to_csv(os.path.join(corr_pca_dir, 'pca_explained_variance.csv'), index_label='component')
-        print(f"Saved pooled PCA scores, loadings and explained variance to {corr_pca_dir}")
 
     if RUN_MODELS:
         # Per stage folder: one CV metrics CSV (all targets, see its 'target' column), held-out

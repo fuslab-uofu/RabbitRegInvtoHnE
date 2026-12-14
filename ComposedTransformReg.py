@@ -32,27 +32,30 @@ def _load_transform(path):
         os.unlink(tmp_path)
 
 def _load_stage(RabbitID, Block, RabbitFolder, moving_key, debug=False):
-    #Everything needed for this stage's fixed->moving point pull:
-    # bare-affine M/t/c (Matrix, translation, center) .pt deformation field cropped to fixed cannonical grid shape- to account for dimsdivbyfour issues.
+    #Everything needed for this stage's fixed->moving point pull, from the standard RabbitData layout.
     paths = find_all_the_paths(RabbitID, Block, RabbitFolder, moving_key)
-    warn_if_oblique(paths['Fixed_FilePath'])
-    fixed_nib_canonical = nib.as_closest_canonical(nib.load(str(paths['Fixed_FilePath'])))
+    fixed_key = PROGRESSION[PROGRESSION.index(moving_key) + 1]
+    return load_stage_from_paths(paths['Fixed_FilePath'],
+                                 find_single_transform(paths['RegFold'], '.h5'),
+                                 find_single_transform(paths['RegFold'], '.pt'),
+                                 label=f"{moving_key}->{fixed_key}", debug=debug)
 
-    slicer_path = find_single_transform(paths['RegFold'], '.h5')
-    dfield_path = find_single_transform(paths['RegFold'], '.pt')
+
+def load_stage_from_paths(fixed_path, slicer_path, dfield_path, label, debug=False):
+    #Everything needed for one Slicer affine + LandMarker field stage's fixed->moving point pull:
+    # bare-affine M/t/c (Matrix, translation, center) .pt deformation field cropped to fixed cannonical grid shape- to account for dimsdivbyfour issues.
+    warn_if_oblique(fixed_path)
+    fixed_nib_canonical = nib.as_closest_canonical(nib.load(str(fixed_path)))
 
     transform = _load_transform(slicer_path)
     assert transform.GetName() in ('AffineTransform', 'MatrixOffsetTransformBase'), (
-        f"{moving_key} stage's .h5 is a {transform.GetName()}, not a bare affine — "
+        f"{label} stage's .h5 is a {transform.GetName()}, not a bare affine — "
         f"this composer only handles affine+deformation-field stages."
     )
     params = np.array(transform.GetParameters())
     M = params[:9].reshape(3, 3)
     t = params[9:]
     c = np.array(transform.GetFixedParameters()[:3])
-
-    fixed_key = PROGRESSION[PROGRESSION.index(moving_key) + 1]
-    label = f"{moving_key}->{fixed_key}"
 
     dfield_raw = torch.load(str(dfield_path), map_location='cpu')['data'].numpy()  # (3, X, Y, Z), 1-indexed
     X, Y, Z = fixed_nib_canonical.shape[:3]

@@ -545,7 +545,7 @@ class TillingGUI(QMainWindow):
 #RabbitFolder='/Users/jbonaventura/Downloads/RabbitHomework/InVtoBF/RabbitData'
 RabbitFolder='/System/Volumes/Data/ceph/hifu/users/jbonaventura/RabbitRegistrationProj/RabbitData'
 
-RabbitID="R24-082"
+RabbitID="R24-103"
 Block = 6
 
 if __name__ == '__main__':
